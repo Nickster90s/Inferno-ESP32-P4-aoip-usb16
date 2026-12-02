@@ -135,10 +135,10 @@ static void status_task(void *arg)
                  g_ptpv1.locked ? "LOCKED" : "unlocked", (unsigned)rx.packets,
                  (unsigned)jb.pkt_late, (unsigned)jb.frames_underrun, (int)jb.level_frames,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-        { extern uint32_t g_mclk_fast_skips, g_mclk_fast_jumps;
-          ESP_LOGI(TAG, "usb gaps max: play %u us  cap %u us  feedback %u us (%u sent, %u failed) | fast clock: %u bad pairs, %u jumps",
+        { extern uint32_t g_mclk_fast_skips, g_mclk_fast_jumps, g_eth_ts_torn_reads;
+          ESP_LOGI(TAG, "usb gaps max: play %u us  cap %u us  feedback %u us (%u sent, %u failed) | fast clock: %u bad pairs, %u jumps | ptp reads across a second: %u",
                    (unsigned)b.out_gap_max_us, (unsigned)b.in_gap_max_us, (unsigned)b.fb_gap_max_us, (unsigned)b.fb_sent,
-                   (unsigned)b.fb_failed, (unsigned)g_mclk_fast_skips, (unsigned)g_mclk_fast_jumps); }
+                   (unsigned)b.fb_failed, (unsigned)g_mclk_fast_skips, (unsigned)g_mclk_fast_jumps, (unsigned)g_eth_ts_torn_reads); }
         a = b;
         {
             static aoip_tx_stats_t t0; aoip_tx_stats_t t; aoip_tx_get_stats(&t);

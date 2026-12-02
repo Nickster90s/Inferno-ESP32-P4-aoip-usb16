@@ -608,13 +608,29 @@ void eth_ts_register_audio_cb(eth_ts_audio_cb_t cb) { s_audio_cb = cb; g_emac_rx
 // PTP clock
 // ---------------------------------------------------------------------------
 
+// THE MAC'S TIME IS TWO REGISTERS, READ ONE AFTER THE OTHER (seconds, then
+// sub-seconds; emac_hal_ptp_get_sys_time). A read that straddles the second
+// boundary comes back a whole second early. Seen about once per 40 minutes at
+// 4000 reads/s: the sender then re-placed every flow one second back and
+// forward again, and a Prodigy reported a flow latency of 1000 ms and a missed
+// packet on each flow. So: read twice, and take the second reading only if it
+// is in the same second as the first and not before it.
+uint32_t g_eth_ts_torn_reads;
+
 esp_err_t eth_ts_get_time(eth_ts_time_t *t)
 {
-    eth_mac_time_t mt;
-    esp_err_t err = esp_eth_ioctl(s_eth, ETH_MAC_ESP_CMD_G_PTP_TIME, &mt);
+    eth_mac_time_t a, b;
+    esp_err_t err = esp_eth_ioctl(s_eth, ETH_MAC_ESP_CMD_G_PTP_TIME, &a);
     if (err != ESP_OK) return err;
-    t->seconds     = mt.seconds;
-    t->nanoseconds = mt.nanoseconds;
+    for (int tries = 0; ; tries++) {
+        err = esp_eth_ioctl(s_eth, ETH_MAC_ESP_CMD_G_PTP_TIME, &b);
+        if (err != ESP_OK) return err;
+        if ((b.seconds == a.seconds && b.nanoseconds >= a.nanoseconds) || tries == 3) break;
+        g_eth_ts_torn_reads++;
+        a = b;
+    }
+    t->seconds     = b.seconds;
+    t->nanoseconds = b.nanoseconds;
     return ESP_OK;
 }
 

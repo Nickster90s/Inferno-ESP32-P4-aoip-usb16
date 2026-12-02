@@ -207,7 +207,7 @@
 // (2 packets) in one of two 5-minute runs; 1 ms was clean for 10 minutes.
 // A click is worse than a quarter of a millisecond. 500 us remains the
 // minimum the controller may set. (The DAC8 kept 2000 for a software sender.)
-#define AP_LATENCY_US_DEFAULT   1000
+#define AP_LATENCY_US_DEFAULT   750
 #define AP_LATENCY_US_MAX       10000
 
 // ---------------------------------------------------------------------------

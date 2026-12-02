@@ -51,7 +51,7 @@ static uint32_t tx_delay_frames(void) { return rate_hz() * 5 / 8000; }   // 0.62
 // but about once in five minutes the audio task is held off ~0.5 ms and a
 // packet arrives at ~0.6-0.8 ms. At 0.5 ms the Prodigy then drops 1-2 packets
 // per flow; 0.75 ms covers it. Lower this only after that hold-off is found.
-uint32_t aoip_tx_latency_ns(void) { return 750000; }
+uint32_t aoip_tx_latency_ns(void) { return 500000; }
 uint16_t aoip_tx_fpp_max(void) { return (uint16_t)(rate_hz() / 6000); }   // 8 at 48k, 16 at 96k: 167 us
 void aoip_tx_channel_name(uint16_t ch1, char *out, uint32_t cap) { snprintf(out, cap, "%02u", (unsigned)ch1); }
 
