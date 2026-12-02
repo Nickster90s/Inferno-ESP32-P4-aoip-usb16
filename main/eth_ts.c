@@ -269,14 +269,15 @@ static void rx_hold_not_flush(void)
 esp_err_t eth_ts_init(void)
 {
     eth_mac_config_t mac_cfg = ETH_MAC_DEFAULT_CONFIG();
-    // EMAC RECEIVE TASK ABOVE EVERYTHING. IDF's default is 15, unpinned --
+    // EMAC RECEIVE TASK ABOVE EVERYTHING ON ITS CORE. IDF's default is 15, unpinned --
     // below the I2S (23), audio RX (22) and PTP (21) tasks on core 0. Starved
     // during a burst (two flows overlapping in a make-before-break repatch),
     // the RX DMA ran out of descriptors and suspended, and since IDF wakes
     // this task only on "frame received", receive never restarted: bench, RX
     // dead for good while TX (heartbeats) carried on. It only copies frames
     // out; running it first costs nothing.
-    mac_cfg.rx_task_prio = 24;
+    // One below the audio task on core 1 (app_config.h, AP_PRIO_TX).
+    mac_cfg.rx_task_prio = AP_PRIO_EMAC_RX;
     // PINNED (USB16). Without this flag the receive task is free to run on
     // either core, and at priority 24 it displaces the audio task (23) on
     // core 1 whenever core 0 is briefly busy: the audio task was seen overdue

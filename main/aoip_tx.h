@@ -33,6 +33,7 @@ typedef struct {
     uint32_t wake_gap_max_us;   // longest time between two wakes of the sender (nominal 250)
     uint32_t isr_gap_max_us;    // longest time between two timer interrupts (nominal 250)
     uint32_t wake_latency_max_us; // longest timer interrupt -> task running
+    uint32_t wake_rescues;      // wakes still unanswered one period later (must stay 0)
     uint32_t pass_max_us;       // longest single pass of the sender
     uint32_t send_max_us;       // longest single esp_eth_transmit
     uint32_t burst_max;         // most packets one wake had to send for one flow

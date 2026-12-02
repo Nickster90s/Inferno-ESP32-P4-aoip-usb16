@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
+#include "esp_private/crosscore_int.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lwip/etharp.h"
@@ -205,6 +206,10 @@ static void build_header(tx_flow_t *f, const uint8_t dmac[6])
 // ---------------------------------------------------------------------------
 static volatile int64_t s_isr_t;
 
+// WAKE SEQUENCE, for the safety net in tx_timer_cb(): the interrupt counts the
+// wakes it has given, the task copies the count when it runs.
+static volatile uint32_t s_isr_seq, s_task_seq;
+
 static void IRAM_ATTR tx_timer_cb(void *arg)
 {
     (void)arg;
@@ -213,6 +218,13 @@ static void IRAM_ATTR tx_timer_cb(void *arg)
     if (last && (uint32_t)(t - last) > s_st.isr_gap_max_us) s_st.isr_gap_max_us = (uint32_t)(t - last);
     last = t;
     s_isr_t = t;
+    // SAFETY NET. If the previous wake is still unanswered a whole period
+    // later, core 1 is running something else while this task is ready: ask it
+    // to reschedule. With the priorities as they are now (see aoip_tx_start)
+    // this should never count; it bounds the damage at one period if the
+    // kernel's missed reschedule finds another way in.
+    if (s_isr_seq != s_task_seq) { s_st.wake_rescues++; esp_crosscore_int_send_yield(1); }
+    s_isr_seq++;
     BaseType_t hp = pdFALSE;
     vTaskNotifyGiveFromISR(s_tx_task, &hp);
     if (hp) esp_timer_isr_dispatch_need_yield();
@@ -236,6 +248,7 @@ static void tx_task(void *arg)
     s_lead_frames = (int32_t)(rate / 4000);
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        s_task_seq = s_isr_seq;
         {   // how late did this wake come, and where did the last pass spend its time?
             static int64_t last;
             const int64_t t = esp_timer_get_time();
@@ -518,7 +531,26 @@ esp_err_t aoip_tx_start(void)
 
     // Core 1: core 0 belongs to emac_rx (16 receive channels at 96 kHz are
     // 24 000 packets/s there).
-    if (xTaskCreatePinnedToCore(tx_task, "aoip_tx", 4096, NULL, 23, &s_tx_task, AP_CORE_CONTROL) != pdPASS)
+    // PRIORITY: ABOVE EVERY TASK ON EITHER CORE (AP_PRIO_TX = 24).
+    //
+    // Being the highest task on its own core was not enough. lwIP guards its
+    // pools with one mutex (SYS_ARCH_PROTECT -> g_lwip_protect_mutex), taken by
+    // the socket users down here on core 1 AND by the Ethernet receive task on
+    // core 0. When emac_rx (then priority 24) blocked on it, the holder -- most
+    // often tx_flows in select(), priority 5 -- inherited 24. Giving the mutex
+    // back drops it to 5 again, and there IDF's SMP kernel misses a reschedule:
+    // xQueueGenericSend() only yields if the task it woke should run on THIS
+    // core (it is pinned to the other one), and never looks at the "yield
+    // required" that the disinheritance returned. So a priority-5 task went on
+    // running on core 1 with this task ready, until something else forced a
+    // switch: 0.5-0.8 ms late, about once in 5-25 minutes, and the reason the
+    // 0.5 ms latency settings would not hold (2026-12-02; caught with a probe
+    // of core 1 through esp_ipc_isr: task ready, priority-5 task running, no
+    // yield pending). The timer interrupt's own yield request had been skipped
+    // too, because at that instant core 1's task had priority 24 > 23.
+    // With this task above anything that can lend its priority, a boosted
+    // task is still below it and the wake always preempts.
+    if (xTaskCreatePinnedToCore(tx_task, "aoip_tx", 4096, NULL, AP_PRIO_TX, &s_tx_task, AP_CORE_CONTROL) != pdPASS)
         return ESP_ERR_NO_MEM;
     const esp_timer_create_args_t ta = { .callback = tx_timer_cb, .dispatch_method = ESP_TIMER_ISR, .name = "aoip_tx" };
     esp_timer_handle_t th;

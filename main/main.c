@@ -143,11 +143,11 @@ static void status_task(void *arg)
         {
             static aoip_tx_stats_t t0; aoip_tx_stats_t t; aoip_tx_get_stats(&t);
             if (t.flows || t.requests != t0.requests)
-                ESP_LOGI(TAG, "tx %u flows  %u pkt/s  send %u.%u us  err %u  silent %u  resync %u  ringjump %u  burst max %u  wake gap max %u (isr gap %u, isr->task %u, pass %u) us  send max %u us | req %u refused %u upd %u stop %u expired %u  ka %u",
+                ESP_LOGI(TAG, "tx %u flows  %u pkt/s  send %u.%u us  err %u  silent %u  resync %u  ringjump %u  burst max %u  wake gap max %u (isr gap %u, isr->task %u, pass %u) us  rescued %u  send max %u us | req %u refused %u upd %u stop %u expired %u  ka %u",
                          (unsigned)t.flows, (unsigned)((t.packets - t0.packets) / 5),
                          (unsigned)(t.packets != t0.packets ? (t.send_us_sum - t0.send_us_sum) / (t.packets - t0.packets) : 0),
                          (unsigned)(t.packets != t0.packets ? (t.send_us_sum - t0.send_us_sum) * 10 / (t.packets - t0.packets) % 10 : 0),
-                         (unsigned)t.send_errors, (unsigned)t.underruns, (unsigned)t.resyncs, (unsigned)t.ring_jumps, (unsigned)t.burst_max, (unsigned)t.wake_gap_max_us, (unsigned)t.isr_gap_max_us, (unsigned)t.wake_latency_max_us, (unsigned)t.pass_max_us, (unsigned)t.send_max_us,
+                         (unsigned)t.send_errors, (unsigned)t.underruns, (unsigned)t.resyncs, (unsigned)t.ring_jumps, (unsigned)t.burst_max, (unsigned)t.wake_gap_max_us, (unsigned)t.isr_gap_max_us, (unsigned)t.wake_latency_max_us, (unsigned)t.pass_max_us, (unsigned)t.wake_rescues, (unsigned)t.send_max_us,
                          (unsigned)t.requests, (unsigned)t.refused, (unsigned)t.updates, (unsigned)t.stops,
                          (unsigned)t.expired, (unsigned)t.keepalives_rx);
             {   // return path: packets that never arrived or came too late, per receive flow

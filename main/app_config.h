@@ -362,9 +362,15 @@
 // delivering, recvfrom() found nothing, and the loop spun -- tcpip starved,
 // task watchdog on IDLE1, audio gone. On core 0 they run alongside tcpip.
 
+// The audio/transmit task (core 1) must be STRICTLY above every task on either
+// core, and the Ethernet receive task above everything else on core 0: a task
+// on core 1 that inherits a core-0 task's priority through an lwIP mutex must
+// still be below the audio task. See aoip_tx_start() for what happens if not.
+#define AP_PRIO_TX          24      // aoip_tx, core 1
+#define AP_PRIO_EMAC_RX     23      // emac_rx, core 0
 #define AP_PRIO_I2S         23
-#define AP_PRIO_RX          22
-#define AP_PRIO_PTP         21
+#define AP_PRIO_RX          21      // aoip_rx; its keepalive task runs at +1
+#define AP_PRIO_PTP         20
 #define AP_PRIO_CONTROL     5
 
 
