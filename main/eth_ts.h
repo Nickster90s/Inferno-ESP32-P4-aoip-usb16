@@ -109,4 +109,14 @@ esp_err_t eth_ts_send_udp_mcast(uint32_t dst_ip, uint16_t dst_port, uint16_t src
 // memberships just age out and the switch quietly stops forwarding our groups.
 esp_err_t eth_ts_mcast_allow(uint32_t group_ip);
 
+// Non-audio frames go to lwIP through a low-priority task (see eth_ts.c).
+uint32_t eth_ts_net_in_dropped(void);
+uint32_t eth_ts_net_in_take_max_us(void);
+
+// A batch of raw frames under one take of the transmit mutex: begin() (ESP_OK
+// = mutex held), any number of _locked(), end().
+esp_err_t eth_ts_raw_tx_begin(void);
+esp_err_t eth_ts_raw_tx_locked(const void *frame, uint32_t len);
+void      eth_ts_raw_tx_end(void);
+
 #endif // ETH_TS_H

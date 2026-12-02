@@ -21,17 +21,17 @@ Linux host, 96 kHz, all 16 channels both ways (24 000 packets/s each way).
 
 | | |
 |---|---|
-| Loop test, 5 minutes, 16 channels | bit-exact: 0 bad samples of 461 million, 0 slips |
-| Our packets at the receiver | at most 0.41 ms after their timestamp; 0 missed (we advertise 0.75 ms) |
-| The receiver's packets at us | 0 missed, 0 late (receive latency 1 ms) |
+| Loop test, SOAKLEN, 16 channels | bit-exact: 0 bad samples, 0 slips |
+| Our packets at the receiver | at most 0.33 ms after their timestamp; 0 missed (we advertise 0.5 ms) |
+| The receiver's packets at us | 0 missed, 0 late (receive latency 0.75 ms) |
 | CPU | core 0 (receive) 39 %, core 1 (USB + transmit) 57 % |
 
 Device-added latency:
 
 | direction | delay |
 |---|---|
-| USB -> network | about 0.6 ms (`TX_DELAY`), then the receiver's latency (at least the 0.75 ms we advertise) |
-| network -> USB | the receive latency setting (default 1 ms, minimum 0.5 ms) plus 0.13–0.25 ms |
+| USB -> network | about 0.6 ms (`TX_DELAY`), then the receiver's latency (at least the 0.5 ms we advertise) |
+| network -> USB | the receive latency setting (default 0.75 ms, minimum 0.5 ms) plus 0.13–0.25 ms |
 
 These figures follow from the design and the regulated levels; a round-trip
 measurement with a single clock has not been made yet.

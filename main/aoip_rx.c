@@ -14,6 +14,10 @@
 #include <string.h>
 #include <errno.h>
 
+int32_t g_rx_margin_min = 100000;
+aoip_rx_late_t g_rx_late[AOIP_RX_LATE_LOG];
+volatile uint32_t g_rx_late_n;
+
 static const char *TAG = "aoip_rx";
 
 typedef struct {
@@ -30,6 +34,7 @@ typedef struct {
     bool     have_next;
     struct sockaddr_in src;         // where this flow's audio comes FROM
     bool     have_src;
+    volatile uint16_t fastw;        // (nslots << 8) | first channel when the word-wise path applies, else 0
 } flow_t;
 
 // THE FLOW KEEPALIVE, sent FROM the audio receive socket TO the transmitter's
@@ -57,34 +62,35 @@ static volatile uint32_t s_peak_hb[AP_NCH];     // the same, for the heartbeat's
 static aoip_rx_stats_t s_st;
 static uint8_t s_rxbuf[1600];
 
-static void handle_packet(flow_t *fl, const uint8_t *buf, int len)
+// The word-wise decode (jb_write_be24_words) needs a multiple of 4 slots on
+// consecutive channels starting at a multiple of 4.
+static uint16_t fastw_of(uint8_t nslots, const int8_t *map)
 {
-    aoip_audio_hdr_t h;
-    if (!aoip_audio_parse(buf, (uint32_t)len, &h)) {
-        if (len < AOIP_AUDIO_HDR_LEN + 3) s_st.short_pkt++;
-        else s_st.bad_magic++;
-        return;
+    if (nslots == 0 || (nslots & 3) || map[0] < 0 || (map[0] & 3) || map[0] + nslots > AP_NCH) return 0;
+    for (int i = 1; i < nslots; i++) if (map[i] != map[0] + i) return 0;
+    return (uint16_t)((nslots << 8) | map[0]);
+}
+
+// Per-packet bookkeeping shared by both decode paths: the late-packet
+// diagnosis, the latency the heartbeat reports, and the missed counter.
+static inline void account(flow_t *fl, uint64_t idx, uint32_t nframes)
+{
+    // LATE-PACKET DIAGNOSIS: how many frames this packet is ahead of the read
+    // position. Below 0 its first frames are already gone. Each such packet is
+    // logged with the spacing of the 12 audio frames up to and including it.
+    {
+        extern uint16_t g_rx_gaps[16]; extern uint32_t g_rx_gap_i;
+        const int32_t margin = (int32_t)((int64_t)idx - jb_play_peek());
+        if (margin > -100000 && margin < 100000) {
+            if (margin < g_rx_margin_min) g_rx_margin_min = margin;
+            if (margin < 0) {
+                aoip_rx_late_t *e = &g_rx_late[g_rx_late_n % AOIP_RX_LATE_LOG];
+                e->t_ms = (uint32_t)(esp_timer_get_time() / 1000); e->margin = (int16_t)margin; e->port = (uint16_t)(fl - s_flows);
+                for (int k = 0; k < 12; k++) e->gaps[k] = g_rx_gaps[(g_rx_gap_i - 12 + k) & 15];
+                g_rx_late_n++;
+            }
+        }
     }
-
-    // Snapshot the slot map: a patch can remap it from the control core.
-    uint8_t nslots;
-    int8_t  map[AP_MAX_CH_PER_FLOW];
-    taskENTER_CRITICAL(&s_map_mux);
-    nslots = fl->nslots;
-    memcpy(map, fl->slot_to_ch, sizeof(map));
-    taskEXIT_CRITICAL(&s_map_mux);
-
-    // The packet must be EXACTLY fpp frames of nslots channels. Checking only
-    // divisibility would let a packet in the previous layout through during a
-    // remap -- 2 slots x 32 frames is also 1 slot x 64 -- and scramble it.
-    uint32_t per_frame = nslots * 3;
-    if (per_frame == 0 || h.sample_bytes != per_frame * fl->fpp) {
-        s_st.wrong_len++;
-        return;
-    }
-    uint32_t nframes = fl->fpp;
-
-    uint64_t idx = aoip_ts_to_samples(h.seconds, h.subsec_samples, rate_hz());
 
     // ACTUAL LATENCY, the controller's number: now - timestamp at receipt,
     // kept as a running max until the heartbeat takes it (inferno
@@ -117,6 +123,38 @@ static void handle_packet(flow_t *fl, const uint8_t *buf, int len)
         fl->next_idx = idx + nframes;
         fl->have_next = true;
     }
+}
+
+static void handle_packet(flow_t *fl, const uint8_t *buf, int len)
+{
+    aoip_audio_hdr_t h;
+    if (!aoip_audio_parse(buf, (uint32_t)len, &h)) {
+        if (len < AOIP_AUDIO_HDR_LEN + 3) s_st.short_pkt++;
+        else s_st.bad_magic++;
+        return;
+    }
+
+    // Snapshot the slot map: a patch can remap it from the control core.
+    uint8_t nslots;
+    int8_t  map[AP_MAX_CH_PER_FLOW];
+    taskENTER_CRITICAL(&s_map_mux);
+    nslots = fl->nslots;
+    memcpy(map, fl->slot_to_ch, sizeof(map));
+    taskEXIT_CRITICAL(&s_map_mux);
+
+    // The packet must be EXACTLY fpp frames of nslots channels. Checking only
+    // divisibility would let a packet in the previous layout through during a
+    // remap -- 2 slots x 32 frames is also 1 slot x 64 -- and scramble it.
+    uint32_t per_frame = nslots * 3;
+    if (per_frame == 0 || h.sample_bytes != per_frame * fl->fpp) {
+        s_st.wrong_len++;
+        return;
+    }
+    uint32_t nframes = fl->fpp;
+
+    uint64_t idx = aoip_ts_to_samples(h.seconds, h.subsec_samples, rate_hz());
+
+    account(fl, idx, nframes);
     if (!jb_write(idx, nframes, nslots, map, h.samples)) fl->missed++;
 
     // Input meter: what the transmitter actually sent. Silence here and the
@@ -195,6 +233,40 @@ static bool fast_input(uint32_t src_ip_be, uint16_t src_port, uint16_t dst_port,
         s_src_note = true;
     }
     handle_packet(fl, payload, (int)len);
+    s_st.fast_packets++;
+    return true;
+}
+
+// The word-wise version (eth_ts.c calls it first). `src` is the uncached frame
+// at word 12 (byte 48). False = not for this path; the caller then copies the
+// frame and takes fast_input() above, which also handles a flow's first
+// packet, strays and odd sources.
+bool aoip_rx_fast_words(uint16_t dst_port, uint32_t src_ip_be, uint16_t src_port, uint32_t plen,
+                        uint32_t sec, uint32_t sub, const volatile uint32_t *src)
+{
+    if (!s_fast) return false;
+    const uint16_t fi = (uint16_t)(dst_port - AOIP_RX_AUDIO_PORT);
+    if (fi >= AP_MAX_FLOWS) return false;
+    flow_t *fl = &s_flows[fi];
+    const uint16_t fw = fl->fastw;
+    if (!fw || !fl->active || fl->sock < 0 || !fl->have_src) return false;
+    if (fl->src.sin_addr.s_addr != src_ip_be || fl->src.sin_port != htons(src_port)) return false;
+    const uint32_t nslots = fw >> 8, ch0 = fw & 0xff, nframes = fl->fpp;
+    if (plen != AOIP_AUDIO_HDR_LEN + nslots * 3 * nframes) return false;
+
+    const uint64_t idx = aoip_ts_to_samples(sec, sub, rate_hz());
+    account(fl, idx, nframes);
+    const bool meter = (fl->packets & 7) == 0;
+    uint32_t pk[AP_MAX_CH_PER_FLOW];
+    if (!jb_write_be24_words(idx, nframes, nslots, ch0, src, meter ? pk : NULL)) fl->missed++;
+    else if (meter) {
+        for (uint32_t s = 0; s < nslots; s++) {
+            if (pk[s] > s_peak_in[ch0 + s]) s_peak_in[ch0 + s] = pk[s];
+            if (pk[s] > s_peak_hb[ch0 + s]) s_peak_hb[ch0 + s] = pk[s];
+        }
+    }
+    fl->packets++;
+    s_st.packets++;
     s_st.fast_packets++;
     return true;
 }
@@ -385,10 +457,12 @@ esp_err_t aoip_rx_bind_flow(uint8_t idx, uint8_t nslots, const int8_t *slot_to_c
         return ESP_FAIL;
     }
 
+    fl->fastw = 0;
     fl->nslots = nslots;
     memcpy(fl->slot_to_ch, slot_to_ch, nslots);
     for (int i = nslots; i < AP_MAX_CH_PER_FLOW; i++) fl->slot_to_ch[i] = -1;
     fl->fpp     = fpp;
+    fl->fastw   = fastw_of(nslots, slot_to_ch);
     fl->port    = AOIP_RX_AUDIO_PORT + idx;
     fl->packets = 0;
     fl->missed = 0;
@@ -408,11 +482,13 @@ esp_err_t aoip_rx_remap_flow(uint8_t idx, uint8_t nslots, const int8_t *slot_to_
         return ESP_ERR_INVALID_ARG;
     flow_t *fl = &s_flows[idx];
     if (!fl->active) return ESP_ERR_INVALID_STATE;
+    fl->fastw = 0;                                  // the general path while the map changes
     taskENTER_CRITICAL(&s_map_mux);
     fl->nslots = nslots;
     memcpy(fl->slot_to_ch, slot_to_ch, nslots);
     for (int i = nslots; i < AP_MAX_CH_PER_FLOW; i++) fl->slot_to_ch[i] = -1;
     taskEXIT_CRITICAL(&s_map_mux);
+    fl->fastw = fastw_of(nslots, slot_to_ch);
     ESP_LOGI(TAG, "flow %u remapped: %u slots", idx, nslots);
     return ESP_OK;
 }

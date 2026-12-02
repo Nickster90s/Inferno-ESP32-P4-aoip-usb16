@@ -1,14 +1,14 @@
-// Web page: status, output volume, firmware update. See web.h.
+// Web page: status, capture mute, firmware update. See web.h.
 //
 //   GET  /                 the page (web_page.html)
 //   GET  /api/status       JSON for the page
-//   POST /api/volume?db=N  output gain, -60..+4 dB (kept); &mute=0|1 (not kept)
+//   POST /api/volume?mute=0|1  mute the capture side (not kept). Level belongs to the host.
 //   POST /api/update       a signed .fw file (tools/fwsign.py) as the body
 //   POST /api/previous     boot the other app slot again
 //
 // The server runs on the control core at control priority, below everything
 // that moves audio. Writing flash stops both cores' caches for each sector,
-// so the output is muted for the whole update; it ends in a restart anyway.
+// so the capture side is muted for the whole update; it ends in a restart anyway.
 
 #include "web.h"
 #include "app_config.h"
@@ -150,11 +150,9 @@ static esp_err_t volume_post(httpd_req_t *req)
 {
     char q[64], v[16];
     if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
-        if (httpd_query_key_value(q, "db", v, sizeof(v)) == ESP_OK)
-            jb_set_gain_db(atoi(v));
         if (httpd_query_key_value(q, "mute", v, sizeof(v)) == ESP_OK)
             jb_set_mute(v[0] == '1');
-        ESP_LOGI(TAG, "volume %d dB%s", jb_get_gain_db(), jb_get_mute() ? ", muted" : "");
+        ESP_LOGI(TAG, "capture %s", jb_get_mute() ? "muted" : "unmuted");
     }
     return status_get(req);
 }
@@ -197,7 +195,7 @@ static esp_err_t update_post(httpd_req_t *req)
     if (s_updating) return fail(req, "409 Conflict", "an update is already running");
     if (!part) return fail(req, "500 Internal Server Error", "no spare app slot");
     if (total < 4096 + FW_TRAILER || total - FW_TRAILER > part->size)
-        return fail(req, "400 Bad Request", "not a DAC8 firmware file (size)");
+        return fail(req, "400 Bad Request", "not a USB16 firmware file (size)");
     const size_t img_len = total - FW_TRAILER;
     const size_t desc_end = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t)
                           + sizeof(esp_app_desc_t);
@@ -234,7 +232,7 @@ static esp_err_t update_post(httpd_req_t *req)
         if (n == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 3) continue;
         if (n <= 0) { err = "upload interrupted"; break; }
         timeouts = 0;
-        if (got == 0 && (uint8_t)buf[0] != ESP_IMAGE_HEADER_MAGIC) { err = "not a DAC8 firmware file"; break; }
+        if (got == 0 && (uint8_t)buf[0] != ESP_IMAGE_HEADER_MAGIC) { err = "not a USB16 firmware file"; break; }
         size_t img_n = got < img_len ? (img_len - got < (size_t)n ? img_len - got : (size_t)n) : 0;
         if (got < desc_end)
             memcpy(head + got, buf, desc_end - got < (size_t)n ? desc_end - got : (size_t)n);
@@ -247,7 +245,7 @@ static esp_err_t update_post(httpd_req_t *req)
         if ((size_t)n > img_n) memcpy(trailer + (got + img_n - img_len), buf + img_n, n - img_n);
         got += n;
         if (got >= desc_end && got - n < desc_end) {
-            // Same key signs only DAC8 builds today; check the project anyway.
+            // One key signs these builds; check the project anyway.
             const esp_app_desc_t *d = (const esp_app_desc_t *)
                 (head + sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t));
             const esp_image_header_t *h = (const esp_image_header_t *)head;
@@ -255,7 +253,7 @@ static esp_err_t update_post(httpd_req_t *req)
             if (head[0] != ESP_IMAGE_HEADER_MAGIC || d->magic_word != ESP_APP_DESC_MAGIC_WORD ||
                 strncmp(d->project_name, esp_app_get_description()->project_name,
                         sizeof(d->project_name)) != 0)
-                err = "not a DAC8 firmware file";
+                err = "not a USB16 firmware file";
             else if (rev < h->min_chip_rev_full || rev > h->max_chip_rev_full)
                 err = "firmware is for another chip revision";
             else

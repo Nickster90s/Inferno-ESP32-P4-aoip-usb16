@@ -93,6 +93,8 @@ void aoip_tx_silence_to(uint64_t now)
     s_w = w;
 }
 
+static volatile uint16_t s_tx_peak[AP_NTX];
+
 // The same, at an index the caller supplies: the USB packet hook files each
 // host packet where the PTP timeline says it belongs (audio_out.c). ISR context.
 void IRAM_ATTR aoip_tx_write_at(const uint8_t *le24, uint32_t nframes, int64_t idx)
@@ -112,6 +114,26 @@ void IRAM_ATTR aoip_tx_write_at(const uint8_t *le24, uint32_t nframes, int64_t i
         for (int c = 0; c < AP_NTX; c++, s += 3, row += 3) { row[0] = s[2]; row[1] = s[1]; row[2] = s[0]; }
     }
     s_w = idx + nframes;
+
+    // Meters for the heartbeat: one packet in sixteen (a meter does not need
+    // every sample), top 16 bits of each channel.
+    static uint32_t n;
+    if ((++n & 15) == 0) {
+        for (uint32_t f = 0; f < nframes; f++) {
+            const uint8_t *s = le24 + (size_t)f * FRAME_BYTES;
+            for (int c = 0; c < AP_NTX; c++, s += 3) {
+                const int32_t v = (int16_t)((uint16_t)s[2] << 8 | s[1]);
+                const uint16_t m = (uint16_t)(v < 0 ? (v == -32768 ? 32767 : -v) : v);
+                if (m > s_tx_peak[c]) s_tx_peak[c] = m;
+            }
+        }
+    }
+}
+
+// Peak per transmit channel since the last call, as a 24-bit magnitude.
+void aoip_tx_take_peaks_hb(uint32_t out[AP_NTX])
+{
+    for (int c = 0; c < AP_NTX; c++) { out[c] = (uint32_t)s_tx_peak[c] << 8; s_tx_peak[c] = 0; }
 }
 
 // ---------------------------------------------------------------------------
@@ -119,11 +141,20 @@ void IRAM_ATTR aoip_tx_write_at(const uint8_t *le24, uint32_t nframes, int64_t i
 // ---------------------------------------------------------------------------
 #define HDR_LEN (14 + 20 + 8 + AOIP_AUDIO_HDR_LEN)
 
+#define TXRUN_ZERO 0x80000000u
+
 typedef struct {
     volatile bool in_use, live;                 // live: MAC known, header built
     uint32_t peer_ip, dst_ip;                   // host order
     uint16_t dst_port, cookie;
     uint8_t  nslots, ch[AP_MAX_CH_PER_FLOW];    // 1-based tx channel per slot, 0 = silence
+    // The same as runs of consecutive channels, for the packet builder: one
+    // memcpy per run and frame instead of a byte loop with a branch per slot.
+    // One word each, so a remap from the control task can never be read torn:
+    // length | offset in the packet's frame << 8 | offset in the ring row << 16,
+    // TXRUN_ZERO for slots that carry silence.
+    volatile uint32_t run[AP_MAX_CH_PER_FLOW];
+    volatile uint8_t  nruns;
     uint16_t fpp, pay_len;
     uint8_t  hdr[HDR_LEN];
     bool     started;
@@ -288,7 +319,7 @@ static void tx_task(void *arg)
         // part of such a burst -- zeros in runs of 2-6 packets, later flows
         // worse, and no amount of send lead helped. A backlog now drains over
         // the next few wakes instead.
-        bool more = true;
+        bool more = true, batch = false;
         for (int round = 0; more && round < 6; round++) {
             more = false;
             for (int i = 0; i < AP_TX_MAX_FLOWS; i++) {
@@ -309,22 +340,33 @@ static void tx_task(void *arg)
                     memset(d, 0, f->pay_len);               // not written yet, or overwritten
                     s_st.underruns++;
                 } else {
-                    for (int64_t fr = 0; fr < fpp; fr++) {
+                    const uint32_t nr = f->nruns, step = (uint32_t)f->nslots * 3;
+                    for (int64_t fr = 0; fr < fpp; fr++, d += step) {
                         const uint8_t *row = s_ring[(uint64_t)(src + fr) & TXR_MASK];
-                        for (int s = 0; s < f->nslots; s++, d += 3) {
-                            const uint8_t c = f->ch[s];
-                            if (c) { const uint8_t *p = row + (c - 1) * 3; d[0] = p[0]; d[1] = p[1]; d[2] = p[2]; }
-                            else   { d[0] = d[1] = d[2] = 0; }
+                        for (uint32_t k = 0; k < nr; k++) {
+                            const uint32_t r = f->run[k], n = r & 0xff, at = (r >> 8) & 0xff;
+                            if (at + n > step) continue;                    // a table from another layout: skip
+                            if (r & TXRUN_ZERO) memset(d + at, 0, n);
+                            else                memcpy(d + at, row + ((r >> 16) & 0xff), n);
                         }
                     }
                 }
 
-                const int64_t t0 = esp_timer_get_time();
-                if (eth_ts_raw_tx(pkt, HDR_LEN + f->pay_len) == ESP_OK) { s_st.packets++; f->packets++; }
+                // One take of the transmit mutex for the whole pass (about six
+                // packets), and the send timed one packet in sixteen.
+                if (!batch) {
+                    if (eth_ts_raw_tx_begin() != ESP_OK) { s_st.send_errors++; f->errors++; goto pass_done; }
+                    batch = true;
+                }
+                const bool timed = (s_st.packets & 15) == 0;
+                const int64_t t0 = timed ? esp_timer_get_time() : 0;
+                if (eth_ts_raw_tx_locked(pkt, HDR_LEN + f->pay_len) == ESP_OK) { s_st.packets++; f->packets++; }
                 else { s_st.send_errors++; f->errors++; }
-                const uint32_t dt = (uint32_t)(esp_timer_get_time() - t0);
-                s_st.send_us_sum += dt;
-                if (dt > s_st.send_max_us) s_st.send_max_us = dt;
+                if (timed) {
+                    const uint32_t dt = (uint32_t)(esp_timer_get_time() - t0);
+                    s_st.send_us_sum += dt; s_st.send_us_n++;
+                    if (dt > s_st.send_max_us) s_st.send_max_us = dt;
+                }
 
                 f->next_ts += fpp;
                 f->sub += (uint32_t)fpp;
@@ -333,6 +375,8 @@ static void tx_task(void *arg)
                 more = true;
             }
         }
+    pass_done:
+        if (batch) eth_ts_raw_tx_end();
         s_pass_end = esp_timer_get_time();
     }
 }
@@ -380,6 +424,17 @@ static void set_slots(tx_flow_t *f, const uint8_t *ids, uint32_t n, uint32_t ava
         uint16_t c = (k < n && 2 * k + 2 <= avail) ? dw_rd16(ids + 2 * k) : 0;
         f->ch[k] = (uint8_t)(c <= AP_NTX ? c : 0);
     }
+    // runs of consecutive channels (the ring row holds the channels in wire order)
+    uint32_t run[AP_MAX_CH_PER_FLOW]; uint8_t nr = 0;
+    for (uint32_t k = 0; k < f->nslots; ) {
+        uint32_t e = k + 1;
+        if (f->ch[k]) while (e < f->nslots && f->ch[e] == f->ch[e - 1] + 1) e++;
+        else          while (e < f->nslots && !f->ch[e]) e++;
+        run[nr++] = ((e - k) * 3) | (k * 3) << 8 | (f->ch[k] ? (uint32_t)(f->ch[k] - 1) * 3 << 16 : TXRUN_ZERO);
+        k = e;
+    }
+    for (uint8_t k = 0; k < nr; k++) f->run[k] = run[k];
+    f->nruns = nr;
 }
 
 static tx_flow_t *by_handle(const uint8_t *h, uint32_t len)

@@ -115,6 +115,84 @@ bool jb_write(uint64_t first_idx, uint32_t nframes,
     return true;
 }
 
+int64_t IRAM_ATTR jb_play_peek(void)
+{
+    int64_t a;
+    do { a = s_play; } while (a != s_play);      // one writer: two equal readings are a whole value
+    return a;
+}
+
+// WORD-WISE WRITE, STRAIGHT FROM THE ETHERNET DMA BUFFER (eth_ts.c, aoip_rx.c).
+//
+// `src` is the driver's NON-CACHED view of the frame, at the 32-bit word that
+// holds the first sample's most significant byte in ITS top byte: the samples
+// start at byte 51 of the frame (14 Ethernet + 20 IP + 8 UDP + 9 audio header),
+// which is 3 mod 4. Every access to that memory is a bus access (~70 ns), so
+// each word is read exactly once and never copied first: 4 samples = 12 wire
+// bytes = 3 loads, 3 shifts-and-ors, 3 stores, against a 61-word copy followed
+// by a byte loop with a branch per sample.
+//
+// Only for a flow whose slots are `nslots` (a multiple of 4) CONSECUTIVE
+// channels starting at `ch0` (a multiple of 4): then the destination in the
+// ring row (48 bytes, word aligned) is word aligned too. Anything else takes
+// jb_write(). Wire is 24-bit big endian, the ring (USB) little endian:
+//
+//     wire bytes  b0 b1 b2 | b3 b4 b5 | b6 b7 b8 | b9 b10 b11      (b0 = top byte of C)
+//     ring bytes  b2 b1 b0 | b5 b4 b3 | b8 b7 b6 | b11 b10 b9
+//
+// `peaks` (may be NULL): max |sample| per slot of this packet, 24-bit.
+typedef uint32_t __attribute__((may_alias)) u32a_t;
+
+bool jb_write_be24_words(uint64_t first_idx, uint32_t nframes, uint32_t nslots, uint32_t ch0,
+                         const volatile uint32_t *src, uint32_t *peaks)
+{
+    if (!s_anchored) return false;
+    const int64_t read_a = jb_play_peek();
+    const int64_t ahead = (int64_t)first_idx - read_a;
+    if (ahead + (int64_t)nframes <= 0) { s_st.pkt_late++; return false; }
+    if (ahead + (int64_t)nframes > AP_FUTURE_GUARD_FRAMES) { s_st.pkt_future++; return false; }
+
+    const uint32_t groups = nslots / 4;
+    uint32_t C = *src++;
+    for (uint32_t f = 0; f < nframes; f++) {
+        const int64_t a = (int64_t)first_idx + f;
+        if (a < read_a) {                           // already read past: skip the frame, keep the carry
+            s_st.frames_part_late++;
+            src += groups * 3;
+            C = src[-1];
+            continue;
+        }
+        u32a_t *dst = (u32a_t *)(s_ring[(uint64_t)a & AP_RING_MASK] + ch0 * 3);
+        for (uint32_t g = 0; g < groups; g++, dst += 3) {
+            const uint32_t W1 = src[0], W2 = src[1], W3 = src[2];
+            src += 3;
+            dst[0] = ((W1 >> 8) & 0xff) | ((W1 & 0xff) << 8) | ((C >> 24) << 16) | (W2 << 24);
+            dst[1] = (W1 >> 24) | ((W1 >> 8) & 0xff00) | ((W2 >> 24) << 16) | ((W2 << 8) & 0xff000000u);
+            dst[2] = ((W2 >> 8) & 0xff) | ((W3 >> 8) & 0xff00) | ((W3 << 8) & 0xff0000) | (W3 << 24);
+            C = W3;
+        }
+    }
+
+    if (peaks) {                                    // from the ring (cached), never from the frame again
+        for (uint32_t s = 0; s < nslots; s++) peaks[s] = 0;
+        for (uint32_t f = 0; f < nframes; f++) {
+            const int64_t a = (int64_t)first_idx + f;
+            if (a < read_a) continue;
+            const uint8_t *p = s_ring[(uint64_t)a & AP_RING_MASK] + ch0 * 3;
+            for (uint32_t s = 0; s < nslots; s++, p += 3) {
+                const int32_t v = (int32_t)(((uint32_t)p[2] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[0] << 8)) >> 8;
+                const uint32_t m = (uint32_t)(v < 0 ? -v : v);
+                if (m > peaks[s]) peaks[s] = m;
+            }
+        }
+    }
+
+    const uint64_t end = first_idx + nframes;
+    if ((int64_t)end - (int64_t)s_rx_head > 0) s_rx_head = end;
+    s_st.pkt_written++;
+    return true;
+}
+
 void IRAM_ATTR jb_read(uint8_t *le24, uint32_t nframes, uint32_t *peaks)
 {
     // Called from the audio task OR from the USB interrupt (never both at

@@ -36,21 +36,14 @@ idf_component_register(
 
 # Sample rate.
 #
-# By default the rate is chosen at BOOT from AP_PIN_RATE_SEL:
-#   open / high -> 48 kHz      closed to GND -> 96 kHz
-#
-# Passing SAMPLE_RATE pins it instead and the pin is ignored:
+# One binary runs 48 and 96 kHz; the rate is latched at boot from NVS (set by
+# the controller), default 96 kHz. Passing SAMPLE_RATE pins it instead:
 #   idf.py -DSAMPLE_RATE=96000 build
-#
-# Either way the same binary runs both rates -- buffers are sized for 96 kHz.
-# The DAC needs no rewiring between them: SCKI is a fixed 24.576 MHz from a
-# dedicated I2S port (512 fs at 48 kHz, 256 fs at 96 kHz are the same number),
-# and only BCK changes.
 if(DEFINED SAMPLE_RATE)
     target_compile_definitions(${COMPONENT_LIB} PUBLIC AP_SAMPLE_RATE=${SAMPLE_RATE})
-    message(STATUS "aoip-rx: sample rate PINNED at ${SAMPLE_RATE} Hz (rate pin ignored)")
+    message(STATUS "usb16: sample rate PINNED at ${SAMPLE_RATE} Hz")
 else()
-    message(STATUS "aoip-rx: sample rate selected at boot by AP_PIN_RATE_SEL")
+    message(STATUS "usb16: sample rate from NVS at boot, default 96 kHz")
 endif()
 
 # Update server the web page checks for new firmware (main/web.c): the first

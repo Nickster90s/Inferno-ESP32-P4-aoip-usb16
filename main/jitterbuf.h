@@ -55,6 +55,13 @@ void jb_reset(uint64_t playout_idx);
 bool jb_write(uint64_t first_idx, uint32_t nframes,
               uint32_t nslots, const int8_t *slot_to_ch, const uint8_t *be24);
 
+int64_t jb_play_peek(void);                // the same, without a lock (one writer)
+
+// Word-wise write straight from the Ethernet DMA buffer; see jitterbuf.c for
+// the conditions (nslots % 4 == 0 consecutive channels from ch0, ch0 % 4 == 0).
+bool jb_write_be24_words(uint64_t first_idx, uint32_t nframes, uint32_t nslots, uint32_t ch0,
+                         const volatile uint32_t *src, uint32_t *peaks);
+
 uint64_t jb_playout_idx(void);           // absolute sample at the DAC now
 uint64_t jb_rx_head(void);
 void     jb_step_playout(int64_t delta_frames);

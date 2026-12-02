@@ -2,12 +2,15 @@
 #include "esp_timer.h"
 #include "app_config.h"
 #include "aoip_wire.h"
+#include "esp_cpu.h"
+#include "esp_rom_sys.h"
 #include "esp_eth.h"
 #include "esp_eth_driver.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "freertos/task.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "esp_mac.h"
 #include "soc/soc_caps.h"
@@ -122,12 +125,16 @@ static inline bool is_audio_frame(const uint8_t *f, uint32_t len, uint16_t lo, u
     return true;
 }
 
-static esp_err_t stack_input_inner(uint8_t *buffer, uint32_t length, void *priv, void *info);
 
 // ZERO-COPY AUDIO (components/esp_eth, "N-Series USB16 PATCH"). The driver
 // shows us each frame in its DMA buffer before copying it; audio is decoded
 // from there and never reaches the copy, the heap or lwIP.
 extern bool (*g_emac_rx_peek_cb)(const uint8_t *frame, uint32_t len);
+
+uint16_t g_rx_gaps[16]; uint32_t g_rx_gap_i;
+
+bool aoip_rx_fast_words(uint16_t dst_port, uint32_t src_ip_be, uint16_t src_port, uint32_t plen,
+                        uint32_t sec, uint32_t sub, const volatile uint32_t *src);   // aoip_rx.c
 
 static bool audio_peek(const uint8_t *frame, uint32_t len)
 {
@@ -137,6 +144,42 @@ static bool audio_peek(const uint8_t *frame, uint32_t len)
     // cached copy). Look at the headers there, then bring the frame into
     // cached memory with one word-wise copy and decode that.
     if (len < 14 + 20 + 8 || len > 1600) return false;
+
+    // WORD-WISE FAST PATH: nine header words read once, then the samples go
+    // from the DMA buffer to the ring without a copy (jitterbuf.c). Byte
+    // offsets: 12 ethertype, 14 IP (IHL 5), 20 fragment, 23 protocol, 26 source
+    // IP, 34 UDP (sport, dport, length, checksum), 42 audio magic, 43 seconds,
+    // 47 sub-second samples, 51 first sample.
+    {
+        const volatile uint32_t *w = (const volatile uint32_t *)frame;
+        const uint32_t w3 = w[3], w5 = w[5];
+        if ((w3 & 0x00ffffffu) == 0x00450008u && (w5 >> 24) == 17 && (w5 & 0xff3fu) == 0) {
+            const uint32_t w9 = w[9];
+            const uint16_t dp = (uint16_t)__builtin_bswap16((uint16_t)w9);
+            if ((uint16_t)(dp - AOIP_RX_AUDIO_PORT) < AP_MAX_FLOWS) {
+                const uint32_t ulen = __builtin_bswap16((uint16_t)(w9 >> 16));
+                const uint32_t w10 = w[10];
+                if (ulen >= 8 + 9 + 3 && 34 + ulen <= len && ((w10 >> 16) & 0xff) == AOIP_AUDIO_MAGIC) {
+                    const uint32_t w6 = w[6], w7 = w[7], w8 = w[8], w11 = w[11], w12 = w[12];
+                    const uint32_t sip = (w6 >> 16) | (w7 << 16);              // as in memory (network order)
+                    const uint16_t sp  = (uint16_t)__builtin_bswap16((uint16_t)(w8 >> 16));
+                    const uint32_t sec = ((w10 >> 24) << 24) | ((w11 & 0xff) << 16) | (w11 & 0xff00) | ((w11 >> 16) & 0xff);
+                    const uint32_t sub = ((w11 >> 24) << 24) | ((w12 & 0xff) << 16) | (w12 & 0xff00) | ((w12 >> 16) & 0xff);
+                    if (aoip_rx_fast_words(dp, sip, sp, ulen - 8, sec, sub, w + 12)) {
+                        s_rx_frames++;
+                        {   // frame spacing for the late-packet diagnosis: the cycle counter, not esp_timer (dear)
+                            static uint32_t prev;
+                            const uint32_t c = esp_cpu_get_cycle_count();
+                            const uint32_t g = (c - prev) / esp_rom_get_cpu_ticks_per_us(); prev = c;
+                            g_rx_gaps[g_rx_gap_i++ & 15] = (uint16_t)(g > 65535 ? 65535 : g);
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
     uint32_t hdr[11];                                   // 44 bytes: Ethernet + IPv4 + UDP
     memcpy(hdr, frame, sizeof(hdr));
     const uint8_t *h8 = (const uint8_t *)hdr;
@@ -149,6 +192,11 @@ static bool audio_peek(const uint8_t *frame, uint32_t len)
     if (!is_audio_frame(frame, len, AOIP_RX_AUDIO_PORT, AP_MAX_FLOWS, &sip, &sp, &dp, &pl, &pn))
         return false;
     int64_t t_in = esp_timer_get_time();
+    {   // spacing of the audio frames as this task gets to them (late-packet diagnosis, aoip_rx.c)
+        static int64_t prev;
+        const int64_t g = prev ? t_in - prev : 0; prev = t_in;
+        g_rx_gaps[g_rx_gap_i++ & 15] = (uint16_t)(g > 65535 ? 65535 : g);
+    }
     if (s_hook_end && t_in - s_hook_end < 2000) s_between_us += (uint64_t)(t_in - s_hook_end);
     if (!s_audio_cb(sip, sp, dp, pl, pn)) return false;
     s_rx_frames++;
@@ -157,12 +205,22 @@ static bool audio_peek(const uint8_t *frame, uint32_t len)
     return true;
 }
 
+typedef struct { uint8_t *buf; uint32_t len; } net_in_t;
+static QueueHandle_t s_net_in_q;
+static uint32_t s_net_in_dropped, s_net_in_max_us;
+static esp_err_t stack_input_inner(uint8_t *buffer, uint32_t length, void *priv, void *info);
+
 static esp_err_t stack_input_info(esp_eth_handle_t eth, uint8_t *buffer,
                                   uint32_t length, void *priv, void *info)
 {
     (void)eth;
     s_rx_frames++;
     int64_t t_in = esp_timer_get_time();
+    {   // spacing of the audio frames as this task gets to them (late-packet diagnosis, aoip_rx.c)
+        static int64_t prev;
+        const int64_t g = prev ? t_in - prev : 0; prev = t_in;
+        g_rx_gaps[g_rx_gap_i++ & 15] = (uint16_t)(g > 65535 ? 65535 : g);
+    }
     if (s_hook_end && t_in - s_hook_end < 2000) s_between_us += (uint64_t)(t_in - s_hook_end);
     esp_err_t r = stack_input_inner(buffer, length, priv, info);
     s_hook_end = esp_timer_get_time();
@@ -192,8 +250,37 @@ static esp_err_t stack_input_inner(uint8_t *buffer, uint32_t length, void *priv,
         // Fall through: lwIP is welcome to it too. Nothing there listens on
         // 319/320, so this costs one socket lookup and keeps the path simple.
     }
-    return esp_netif_receive((esp_netif_t *)priv, buffer, length, NULL);
+    // NOT esp_netif_receive() FROM HERE. That allocates a pbuf, and lwIP guards
+    // its pools with a mutex shared with every socket user (SYS_ARCH_PROTECT).
+    // When one of those -- priority 5 on core 1 -- held it, this task (the
+    // one that must never wait) blocked until the holder got to run, and the
+    // holder only runs in the gaps the audio task leaves: receive was seen
+    // advancing one frame per 250 us for 2 ms, the audio frames behind it
+    // arrived 0.5 ms late, and the capture side played zeros (2 events per
+    // 5-10 minutes at 0.5-0.75 ms latency; RXLATE diagnosis, 2026-12-02).
+    // The frame goes to a low-priority task instead; a queue only takes a
+    // spinlock.
+    (void)priv;
+    const net_in_t m = { buffer, length };
+    if (xQueueSend(s_net_in_q, &m, 0) != pdTRUE) { free(buffer); s_net_in_dropped++; }
+    return ESP_OK;
 }
+
+static void net_in_task(void *arg)
+{
+    (void)arg;
+    net_in_t m;
+    for (;;) {
+        if (xQueueReceive(s_net_in_q, &m, portMAX_DELAY) != pdTRUE) continue;
+        const int64_t t0 = esp_timer_get_time();
+        esp_netif_receive(s_netif, m.buf, m.len, NULL);         // takes ownership of the buffer
+        const uint32_t dt = (uint32_t)(esp_timer_get_time() - t0);
+        if (dt > s_net_in_max_us) s_net_in_max_us = dt;
+    }
+}
+
+uint32_t eth_ts_net_in_dropped(void) { return s_net_in_dropped; }
+uint32_t eth_ts_net_in_take_max_us(void) { const uint32_t v = s_net_in_max_us; s_net_in_max_us = 0; return v; }
 
 // ---------------------------------------------------------------------------
 // Events
@@ -380,6 +467,8 @@ esp_err_t eth_ts_init(void)
     s_netif = esp_netif_new(&netif_cfg);
     ESP_ERROR_CHECK(esp_netif_attach(s_netif, esp_eth_new_netif_glue(s_eth)));
 
+    s_net_in_q = xQueueCreate(64, sizeof(net_in_t));
+    xTaskCreatePinnedToCore(net_in_task, "net_in", 4096, NULL, AP_PRIO_NET_IN, NULL, AP_CORE_AUDIO);
     // Take over the input path so PTP frames can be seen with their timestamps.
     ESP_ERROR_CHECK(esp_eth_update_input_path_info(s_eth, stack_input_info, s_netif));
 
@@ -600,6 +689,13 @@ void eth_ts_link_info(int *mbit, bool *full_duplex)
 
 // A complete Ethernet frame, straight to the EMAC (aoip_tx.c: audio flows).
 esp_err_t eth_ts_raw_tx(const void *frame, uint32_t len) { return esp_eth_transmit(s_eth, (void *)frame, len); }
+// Several frames under one take of the driver's transmit mutex (components/esp_eth patch).
+esp_err_t esp_eth_transmit_begin(esp_eth_handle_t hdl);
+esp_err_t esp_eth_transmit_locked(esp_eth_handle_t hdl, void *buf, size_t length);
+void      esp_eth_transmit_end(esp_eth_handle_t hdl);
+esp_err_t eth_ts_raw_tx_begin(void) { return esp_eth_transmit_begin(s_eth); }
+esp_err_t eth_ts_raw_tx_locked(const void *frame, uint32_t len) { return esp_eth_transmit_locked(s_eth, (void *)frame, len); }
+void      eth_ts_raw_tx_end(void) { esp_eth_transmit_end(s_eth); }
 esp_netif_t *eth_ts_netif(void) { return s_netif; }
 void eth_ts_register_ptp_cb(eth_ts_ptp_cb_t cb) { s_ptp_cb = cb; }
 void eth_ts_register_audio_cb(eth_ts_audio_cb_t cb) { s_audio_cb = cb; g_emac_rx_peek_cb = audio_peek; }

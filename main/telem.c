@@ -85,7 +85,6 @@ static int build_stats(char *out, size_t cap)
         "eth_rx_restarts=%u\neth_fifo_hang_reboots=%u\ndma_isr_gaps=%u\n"
         "eth_phy_resets=%u\n"
         "rate_hz=%u\n"
-        "rate_pin=%d\n"
         "rate_pinned=%d\n"
         "rate_fpp=%u\n"
         "ptp_locked=%d\nptp_lock_losses=%u\n"
@@ -154,7 +153,7 @@ static int build_stats(char *out, size_t cap)
         // silent reboot is a crash, and says which kind.
         (int)esp_reset_reason(),
         (unsigned)eth_ts_rx_kicks(), (unsigned)eth_ts_rx_restarts(), (unsigned)eth_ts_fifo_hang_reboots(), (unsigned)jb.isr_gaps, (unsigned)eth_ts_phy_resets(),
-        (unsigned)rate_hz(), rate_pin_level(), (int)rate_is_pinned(),
+        (unsigned)rate_hz(), (int)rate_is_pinned(),
         (unsigned)rate_get()->fpp,
         g_ptpv1.locked, (unsigned)g_ptpv1.lock_losses, g_ptpv1.have_master,
         (long long)g_ptpv1.offset_ns, (long long)g_ptpv1.mean_path_delay_ns,

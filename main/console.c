@@ -31,12 +31,12 @@ static void help(void)
       "\n"
       "  s            stats summary\n"
       "  a [0|1]      media clock discipline: disarm / arm (toggle if no arg)\n"
-      "  l <us>       playout latency, %u..%u us\n"
+      "  l <us>       receive latency, %u..%u us\n"
       "  r            re-anchor the playout pointer to PTP now\n"
       "  n <name>     device name (re-advertises mDNS)\n"
       "  k            force a subscription refresh\n"
       "  E            restart the EMAC (as the RX watchdog does)\n"
-      "  m [0|1]      DAC mute\n"
+      "  m [0|1]      mute the capture (USB in) side\n"
       "  ?            this help\n\n",
       (unsigned)rate_get()->latency_min_us, AP_LATENCY_US_MAX);
 }
@@ -72,18 +72,14 @@ static void stats(void)
     subscriber_stats_t sub; subscriber_get_stats(&sub);
     const rate_profile_t *r = rate_get();
     printf("\n"
-           "  rate      %s  BCK %.3f MHz  SCKI %.3f MHz  fpp %u  %s\n"
+           "  rate      %s  fpp %u requested  %s\n"
            "  ptp       %s  offset %lld ns  path %lld ns  rate %d ppb  steps %u\n"
            "  ptp pair  sync %u  followup %u  lost %u  orphan %u  mispair %u  no_hw_ts %u\n"
            "  mclk      %s %s  err %d frames  ppb %d (target %d, LSB %u ppb)  anchors %u\n"
            "  buffer    level %d frames  underruns %u  late %u  future %u  steps %u\n"
            "  flows     %u active  req %u/%u  keepalive %u ok / %u lost\n"
            "  latency   %u us\n\n",
-           r->label, r->bck_fs * (double)r->hz / 1e6,
-           r->scki_fs * (double)r->hz / 1e6, r->fpp,
-           rate_is_pinned() ? "pinned at build time"
-                            : (rate_pin_level() < 0 ? "pin unread"
-                               : (rate_pin_level() ? "pin open" : "pin closed")),
+           r->label, r->fpp, rate_is_pinned() ? "pinned at build time" : "from NVS or default",
            g_ptpv1.locked ? "LOCKED" : "unlocked",
            (long long)g_ptpv1.offset_ns, (long long)g_ptpv1.mean_path_delay_ns,
            (int)g_ptpv1.rate_ppb, (unsigned)g_ptpv1.step_count,

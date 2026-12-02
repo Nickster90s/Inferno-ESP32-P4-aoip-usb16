@@ -30,6 +30,7 @@ typedef struct {
     uint32_t requests, refused, updates, stops, expired;
     uint32_t keepalives_rx;     // 13 37 from receivers
     uint32_t send_us_sum;       // time inside esp_eth_transmit
+    uint32_t send_us_n;          // ... over this many timed sends (one in sixteen)
     uint32_t wake_gap_max_us;   // longest time between two wakes of the sender (nominal 250)
     uint32_t isr_gap_max_us;    // longest time between two timer interrupts (nominal 250)
     uint32_t wake_latency_max_us; // longest timer interrupt -> task running
@@ -60,5 +61,8 @@ uint32_t aoip_tx_get_lead_us(void);
 uint32_t aoip_tx_latency_ns(void);
 uint16_t aoip_tx_fpp_max(void);
 void     aoip_tx_channel_name(uint16_t ch1, char *out, uint32_t cap);   // "01".."16"
+
+// Peak per transmit channel (what the host plays) since the last call, 24-bit magnitude.
+void aoip_tx_take_peaks_hb(uint32_t out[AP_NTX]);
 
 #endif // AOIP_TX_H

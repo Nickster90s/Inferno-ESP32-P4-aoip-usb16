@@ -32,6 +32,13 @@ typedef struct {
     uint16_t src_other_port;    // ... host order
 } aoip_rx_stats_t;
 
+// Late-packet diagnosis (see aoip_rx.c).
+#define AOIP_RX_LATE_LOG 16
+typedef struct { uint32_t t_ms; int16_t margin; uint16_t port; uint16_t gaps[12]; } aoip_rx_late_t;
+extern int32_t g_rx_margin_min;             // smallest margin (frames) since the status line took it
+extern aoip_rx_late_t g_rx_late[AOIP_RX_LATE_LOG];
+extern volatile uint32_t g_rx_late_n;
+
 esp_err_t aoip_rx_start(void);
 
 // FAST PATH (default on): audio decoded in the EMAC receive task, bypassing

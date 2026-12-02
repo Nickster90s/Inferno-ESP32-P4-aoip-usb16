@@ -145,8 +145,8 @@ static void status_task(void *arg)
             if (t.flows || t.requests != t0.requests)
                 ESP_LOGI(TAG, "tx %u flows  %u pkt/s  send %u.%u us  err %u  silent %u  resync %u  ringjump %u  burst max %u  wake gap max %u (isr gap %u, isr->task %u, pass %u) us  rescued %u  send max %u us | req %u refused %u upd %u stop %u expired %u  ka %u",
                          (unsigned)t.flows, (unsigned)((t.packets - t0.packets) / 5),
-                         (unsigned)(t.packets != t0.packets ? (t.send_us_sum - t0.send_us_sum) / (t.packets - t0.packets) : 0),
-                         (unsigned)(t.packets != t0.packets ? (t.send_us_sum - t0.send_us_sum) * 10 / (t.packets - t0.packets) % 10 : 0),
+                         (unsigned)(t.send_us_n != t0.send_us_n ? (t.send_us_sum - t0.send_us_sum) / (t.send_us_n - t0.send_us_n) : 0),
+                         (unsigned)(t.send_us_n != t0.send_us_n ? (t.send_us_sum - t0.send_us_sum) * 10 / (t.send_us_n - t0.send_us_n) % 10 : 0),
                          (unsigned)t.send_errors, (unsigned)t.underruns, (unsigned)t.resyncs, (unsigned)t.ring_jumps, (unsigned)t.burst_max, (unsigned)t.wake_gap_max_us, (unsigned)t.isr_gap_max_us, (unsigned)t.wake_latency_max_us, (unsigned)t.pass_max_us, (unsigned)t.wake_rescues, (unsigned)t.send_max_us,
                          (unsigned)t.requests, (unsigned)t.refused, (unsigned)t.updates, (unsigned)t.stops,
                          (unsigned)t.expired, (unsigned)t.keepalives_rx);
@@ -154,7 +154,15 @@ static void status_task(void *arg)
                 uint32_t m[AP_MAX_FLOWS]; char ml[80]; int mo = 0;
                 for (int i = 0; i < AP_MAX_FLOWS; i++) { m[i] = aoip_rx_flow_missed((uint8_t)i); mo += snprintf(ml + mo, sizeof(ml) - mo, "%u ", (unsigned)m[i]); }
                 jb_stats_t js; jb_get_stats(&js);
-                ESP_LOGI(TAG, "rx flows missed (cumulative): %s partial-late frames %u", ml, (unsigned)js.frames_part_late);
+                ESP_LOGI(TAG, "rx flows missed (cumulative): %s partial-late frames %u  tightest margin %d fr | to lwIP: longest %u us, dropped %u", ml, (unsigned)js.frames_part_late, (int)g_rx_margin_min, (unsigned)eth_ts_net_in_take_max_us(), (unsigned)eth_ts_net_in_dropped());
+                g_rx_margin_min = 100000;
+                static uint32_t lf;
+                if (lf + AOIP_RX_LATE_LOG < g_rx_late_n) lf = g_rx_late_n - AOIP_RX_LATE_LOG;
+                for (; lf < g_rx_late_n; lf++) {
+                    const aoip_rx_late_t *e = &g_rx_late[lf % AOIP_RX_LATE_LOG];
+                    ESP_LOGW(TAG, "RXLATE #%u t=%u ms flow %u margin %d fr | frame spacing us: %u %u %u %u %u %u %u %u %u %u %u [%u]", (unsigned)lf, (unsigned)e->t_ms, e->port, e->margin,
+                             e->gaps[0], e->gaps[1], e->gaps[2], e->gaps[3], e->gaps[4], e->gaps[5], e->gaps[6], e->gaps[7], e->gaps[8], e->gaps[9], e->gaps[10], e->gaps[11]);
+                }
             }
             static char fl[420];
             int mb; bool fd; eth_ts_link_info(&mb, &fd);
@@ -163,15 +171,10 @@ static void status_task(void *arg)
             t0 = t;
         }
         {
-            static uint64_t h0, b0; static uint32_t f0;
-            uint64_t h, bt; eth_ts_hook_times(&h, &bt);
-            uint32_t f = eth_ts_rx_frames();
-            if (f != f0)
-                ESP_LOGI(TAG, "rx %u frames/s: decode %u.%u us, driver between frames %u.%u us",
-                         (unsigned)((f - f0) / 5),
-                         (unsigned)((h - h0) / (f - f0)), (unsigned)((h - h0) * 10 / (f - f0) % 10),
-                         (unsigned)((bt - b0) / (f - f0)), (unsigned)((bt - b0) * 10 / (f - f0) % 10));
-            h0 = h; b0 = bt; f0 = f;
+            static uint32_t f0;
+            const uint32_t f = eth_ts_rx_frames();
+            if (f != f0) ESP_LOGI(TAG, "rx %u frames/s", (unsigned)((f - f0) / 5));
+            f0 = f;
         }
 
         // CPU, WITHOUT uxTaskGetSystemState(): that call suspends the scheduler

@@ -154,32 +154,34 @@ not moving.
 | USB-side buffering while streaming | none (direct path); TinyUSB FIFOs unused | `audio_out.c` |
 | Playback level target | 0 frames (write head = clock) | `tud_audio_rx_packet_isr` |
 | Capture packet | 11 / 12 / 13 frames, 1.5 frames hysteresis | `tud_audio_tx_packet_isr` |
-| Sender / clock-publish period | 250 us | `aoip_tx.c`, `PUMP_HZ` |
+| Sender / clock-publish period | 250 us (GPTimer, interrupt level 3, core 0) | `aoip_tx.c`, `PUMP_HZ` |
+| Priorities | aoip_tx 24 (core 1) > emac_rx 23 > aoip_ka 22 > aoip_rx 21 > ptp 20 (core 0) | `app_config.h` |
 | TX_DELAY | 60 frames = 0.625 ms (lead + one packet + 0.25 ms) | `tx_delay_frames()` |
-| Latency we advertise on our TX channels | 0.75 ms (a receiver plays at max(own, this)) | `aoip_tx_latency_ns()` |
+| Latency we advertise on our TX channels | 0.5 ms (a receiver plays at max(own, this)) | `aoip_tx_latency_ns()` |
 | Send lead | 24 frames = 0.25 ms, max 0.3 ms | `s_lead_frames` |
-| Receive latency default | 1 ms (min 0.5 ms; NVS overrides) | `AP_LATENCY_US_DEFAULT`, `rate.c` |
+| Receive latency default | 0.75 ms (min 0.5 ms; NVS overrides) | `AP_LATENCY_US_DEFAULT`, `rate.c` |
 | Receive ring / TX ring | 2048 / 1024 frames | `AP_RING_FRAMES`, `TXR_FRAMES` |
 | EMAC descriptors | 48 RX, 20 TX, 1600-byte buffers | `sdkconfig.defaults` |
 | RX interrupt watchdog | 44 (~62 us) | `eth_ts.c` |
 
 Device-added latency now: about **0.6 ms** USB→network (TX_DELAY), and one to
 two USB microframes (**0.13–0.25 ms**) on top of the receive latency setting
-(1 ms) network→USB. The Prodigy (own setting 0.5 ms) runs our flows at
-0.75 ms because we advertise that. Derived from the design and the regulated level, not yet measured
+(0.75 ms) network→USB. The Prodigy (own setting 0.5 ms) runs our flows at
+0.5 ms. Derived from the design and the regulated level, not yet measured
 with one clock.
 
-### Measured state (2026-12-01 late, through the Prodigy, 16x16 @ 96 kHz)
-- **5-minute soak on the final settings (advertise 0.75 ms, receive 1 ms):
-  all 16 channels bit-exact, 0 bad samples of 461 million, 0 slips.** The
-  Prodigy sees our packets at most 0.41 ms after their timestamp, 0 missed; we
-  miss 0 of its packets. With tighter settings (0.5 ms advertised, or 0.75 ms
-  receive) there was about one event per five minutes: see "Open work" 0.
+### Measured state (2026-12-02, through the Prodigy, 16x16 @ 96 kHz)
+- **Settings: advertise 0.5 ms, receive 0.75 ms.** 5-minute loop: all 16
+  channels bit-exact, 0 bad samples of 460.8 million, 0 slips; the Prodigy
+  sees our packets at most 0.33 ms after their timestamp, 0 missed; we miss 0
+  of its packets. (SOAK10)
+- Audio task wake gap: at most ~335 us in 50 minutes of streaming (it was up
+  to 890 us once per 5-25 minutes before the priority fix, see "Tasks").
+- Receive at 0.5 ms is NOT clean yet: 2 late events (32-64 samples, all
+  channels) in 5 minutes. Before the fixes of 2026-12-02 it was several per
+  minute. See "Open work" 3.
 - Load: 24 000 packets/s each way. Core 0: emac_rx 39 %. Core 1: aoip_tx 57 %
   while USB streams (idle 37 %), which includes the USB interrupt's time.
-- Receive lateness of the Prodigy's packets at us: 0.26–0.33 ms typical, up to
-  ~0.8 ms. That is why the receive default is 1 ms: at 0.5 ms a few frames per
-  minute were late, at 0.75 ms one event (2 packets) in one of two 5-minute runs.
 - What peers ask for: the Prodigy requests **4 flows × 4 ch, fpp 16** from us
   and refreshes by repeating the request. We request 2 flows × 8 ch from it and
   it caps fpp at **8** at 96 kHz (12 000 packets/s per flow).
@@ -251,6 +253,12 @@ with one clock.
   an address, not an error.
 
 ### Ethernet (EMAC)
+- **The MAC's PTP time is two registers; `eth_ts_get_time()` reads twice.**
+  A read across the second boundary came back one second early (~once per
+  1-2 minutes at 4000 reads/s is what the counter shows; `ptp reads across a
+  second` on the status line). Unguarded, the sender re-placed every flow a
+  second back and forth: the Prodigy reported 1000 ms flow latency and one
+  missed packet per flow (`resync` +4 per event, with USB idle).
 - **Transmit must be store-and-forward** (`tx_str_fwd = 1`, threshold 256).
   IDF's default starts sending after 64 bytes; with 24 000 frames/s arriving
   the TX DMA came up short mid-frame, frames were cut, 17 % of sends were
@@ -339,15 +347,10 @@ with one clock.
 ---
 
 ## Open work
-0. **The rare hold-off.** About once in five minutes the audio task (aoip_tx,
-   priority 23, core 1) does not run for ~0.5 ms after being woken (wake gap
-   772 us against a normal maximum of ~400). At an advertised latency of 0.5 ms
-   the Prodigy then misses 1-2 packets per flow, so we advertise 0.75 ms.
-   Receive has a similar rare event (packets > 0.75 ms late), hence the 1 ms
-   default. To find it: put the sampler back (from the 250 us timer ISR on
-   core 0, record `xTaskGetCurrentTaskHandleForCore(1)` when the task is
-   overdue) -- that is how the unpinned emac_rx was caught. Suspects not yet
-   excluded: the IPC task (priority 24), USB control requests, lwIP timers.
+0. (Solved 2026-12-02: the rare hold-off was a missed reschedule after
+   priority inheritance, see "Tasks, cores, priorities". Two more faults fell
+   out of the hunt: the esp_timer that lost an alarm, and the PTP time read
+   across a second boundary -- "Ethernet" below.)
 1. Ethernet CPU (designed by the research agents, not built): word-wise
    in-place receive decode, batch transmit that builds packets directly in the
    DMA buffers. Expected: emac_rx ~20 %, sender ~30 %. (Putting ALL receive
@@ -356,9 +359,10 @@ with one clock.
    left and a 5th transmit flow (36 000 packets/s) already overloads it.
 2. Measure true round-trip latency with one clock (a single duplex ALSA
    client, or `jack_iodelay`); the figures above are derived, not measured.
-3. Receive latency below 1 ms would need the Prodigy's packets to arrive
-   earlier: look at what remains of our own service delay (watchdog 62 us,
-   every 8th descriptor) before blaming the transmitter.
+3. Receive latency 0.5 ms: 2 late events per 5 minutes remain. Not known
+   whether the Prodigy sends those packets late or we serve them late: log
+   the arrival time of late packets against their timestamp (and emac_rx's
+   own wake gap) before blaming the transmitter.
 4. Soaks of hours; other hosts (macOS, Windows — shared mode stops at 8
    channels); 48 kHz re-test; the v3 chip build.
 5. Needs the user: Dante Controller's view of the 16 TX channels (ARC
