@@ -21,10 +21,10 @@ Linux host, 96 kHz, all 16 channels both ways (24 000 packets/s each way).
 
 | | |
 |---|---|
-| Loop test, SOAKLEN, 16 channels | bit-exact: 0 bad samples, 0 slips |
-| Our packets at the receiver | at most 0.33 ms after their timestamp; 0 missed (we advertise 0.5 ms) |
+| Loop test, 5 minutes, 16 channels | bit-exact: 0 bad samples of 461 million, 0 slips |
+| Our packets at the receiver | at most 0.34 ms after their timestamp; 0 missed (we advertise 0.5 ms) |
 | The receiver's packets at us | 0 missed, 0 late (receive latency 0.75 ms) |
-| CPU | core 0 (receive) 39 %, core 1 (USB + transmit) 57 % |
+| CPU | core 0 (receive) 27 %, core 1 (USB + transmit) 44 % |
 
 Device-added latency:
 

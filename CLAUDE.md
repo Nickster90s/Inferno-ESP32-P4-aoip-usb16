@@ -155,7 +155,7 @@ not moving.
 | Playback level target | 0 frames (write head = clock) | `tud_audio_rx_packet_isr` |
 | Capture packet | 11 / 12 / 13 frames, 1.5 frames hysteresis | `tud_audio_tx_packet_isr` |
 | Sender / clock-publish period | 250 us (GPTimer, interrupt level 3, core 0) | `aoip_tx.c`, `PUMP_HZ` |
-| Priorities | aoip_tx 24 (core 1) > emac_rx 23 > aoip_ka 22 > aoip_rx 21 > ptp 20 (core 0) | `app_config.h` |
+| Priorities | aoip_tx 24 (core 1) > emac_rx 23 > aoip_ka 22 > aoip_rx 21 > ptp 20 > net_in 19 (core 0) | `app_config.h` |
 | TX_DELAY | 60 frames = 0.625 ms (lead + one packet + 0.25 ms) | `tx_delay_frames()` |
 | Latency we advertise on our TX channels | 0.5 ms (a receiver plays at max(own, this)) | `aoip_tx_latency_ns()` |
 | Send lead | 24 frames = 0.25 ms, max 0.3 ms | `s_lead_frames` |
@@ -173,15 +173,20 @@ with one clock.
 ### Measured state (2026-12-02, through the Prodigy, 16x16 @ 96 kHz)
 - **Settings: advertise 0.5 ms, receive 0.75 ms.** 5-minute loop: all 16
   channels bit-exact, 0 bad samples of 460.8 million, 0 slips; the Prodigy
-  sees our packets at most 0.33 ms after their timestamp, 0 missed; we miss 0
-  of its packets. (SOAK10)
-- Audio task wake gap: at most ~335 us in 50 minutes of streaming (it was up
-  to 890 us once per 5-25 minutes before the priority fix, see "Tasks").
-- Receive at 0.5 ms is NOT clean yet: 2 late events (32-64 samples, all
-  channels) in 5 minutes. Before the fixes of 2026-12-02 it was several per
-  minute. See "Open work" 3.
-- Load: 24 000 packets/s each way. Core 0: emac_rx 39 %. Core 1: aoip_tx 57 %
-  while USB streams (idle 37 %), which includes the USB interrupt's time.
+  sees our packets at most 0.34 ms after their timestamp, 0 missed; we miss 0
+  of its packets.
+- Receive margin (status line "tightest margin": frames a packet is ahead of
+  the read position; 72 = the whole 0.75 ms): never below 42 in 20 minutes.
+  At 0.5 ms receive (48 frames) it was never below 19 in 10 minutes, with 0
+  late and 0 missed on the board's counters -- but that run's bit comparison
+  was lost (the analysis job was stopped for memory), so 0.75 ms stays the
+  default until a 0.5 ms run has been compared.
+- Audio task wake gap: at most ~350 us (it was up to 890 us once per 5-25
+  minutes before the priority fix, see "Tasks").
+- Load: 24 000 packets/s each way. Core 0: emac_rx 27 %. Core 1: aoip_tx 44 %
+  while USB streams (36 % with USB idle), which includes the USB interrupt's
+  time. A send costs 3.9 us. (Before the word-wise receive and the transmit
+  batch: 41 % / 58 % / 7.9 us.)
 - What peers ask for: the Prodigy requests **4 flows × 4 ch, fpp 16** from us
   and refreshes by repeating the request. We request 2 flows × 8 ch from it and
   it caps fpp at **8** at 96 kHz (12 000 packets/s per flow).
@@ -253,6 +258,25 @@ with one clock.
   an address, not an error.
 
 ### Ethernet (EMAC)
+- **emac_rx must never call lwIP.** `esp_netif_receive()` allocates a pbuf
+  under lwIP's pool mutex; with a priority-5 holder on core 1 emac_rx blocked
+  until that task got to run, which is only in the gaps the audio task
+  leaves. Receive then advanced one frame per 250 us for ~2 ms and audio
+  frames arrived 0.5 ms late (2 events per 5-10 minutes; they were exactly
+  whole seconds apart because the trigger was other devices' once-a-second
+  multicast). Non-audio frames now go through a queue to `net_in` (priority
+  19, core 0), which was seen blocked for up to 1.26 ms -- harmlessly.
+- Audio receive is decoded WORD-WISE from the uncached DMA buffer into the
+  ring (`jb_write_be24_words`): nine header words, then 3 loads / 3 stores
+  per 4 samples. Only for flows on 4n consecutive channels starting at a
+  multiple of 4 (`fastw`); a flow's first packet, odd maps and odd sources
+  take the copying path (`fast_input`). The transform was checked against the
+  byte loop on the PC with random data before it went on the board.
+- Transmit: one take of the driver mutex per pass
+  (`eth_ts_raw_tx_begin/_locked/_end`), packets built from runs of
+  consecutive channels (`tx_flow_t.run`). The Prodigy asks for 4-channel
+  flows starting at channels 2, 6, 10 and 14 (one wraps to 1), so nothing on
+  the transmit side is word aligned: build cached, one copy to the DMA buffer.
 - **The MAC's PTP time is two registers; `eth_ts_get_time()` reads twice.**
   A read across the second boundary came back one second early (~once per
   1-2 minutes at 4000 reads/s is what the counter shows; `ptp reads across a
@@ -351,25 +375,22 @@ with one clock.
    priority inheritance, see "Tasks, cores, priorities". Two more faults fell
    out of the hunt: the esp_timer that lost an alarm, and the PTP time read
    across a second boundary -- "Ethernet" below.)
-1. Ethernet CPU (designed by the research agents, not built): word-wise
-   in-place receive decode, batch transmit that builds packets directly in the
-   DMA buffers. Expected: emac_rx ~20 %, sender ~30 %. (Putting ALL receive
-   descriptors on the interrupt watchdog was tried: no CPU gain, packets later.
-   What is left of the receive cost is per-frame work, not interrupts.) Worth doing before adding features: core 1 has ~37 %
-   left and a 5th transmit flow (36 000 packets/s) already overloads it.
+1. Ethernet CPU, what is left (the agent's rows 4-5): decode from the cached
+   address with one cache invalidate per batch, a contiguous transmit arena
+   with one writeback per batch. Estimated 3 us per frame each way; needs
+   `esp_cache_msync` timed for 64 / 1536 / 9600 bytes first.
 2. Measure true round-trip latency with one clock (a single duplex ALSA
    client, or `jack_iodelay`); the figures above are derived, not measured.
-3. Receive latency 0.5 ms: 2 late events per 5 minutes remain. Not known
-   whether the Prodigy sends those packets late or we serve them late: log
-   the arrival time of late packets against their timestamp (and emac_rx's
-   own wake gap) before blaming the transmitter.
+3. Receive latency 0.5 ms as the default: looks clean on the counters (see
+   "Measured state"); needs one bit-compared run. Mind the PC's memory: a
+   10-minute `looptest.py` holds the whole signal in RAM.
 4. Soaks of hours; other hosts (macOS, Windows — shared mode stops at 8
    channels); 48 kHz re-test; the v3 chip build.
 5. Needs the user: Dante Controller's view of the 16 TX channels (ARC
-   0x2000/0x2010 were ported from the FPGA and never checked against it).
-6. Small: TX meters in the heartbeat (0x8002 has ntx = 0), the dead volume
-   slider on the web page, stale DAC8 comments in `app_config.h` / `rate.c`,
-   the `p4v3` defaults untested here.
+   0x2000/0x2010 were ported from the FPGA and never checked against it) and
+   of the transmit meters added to heartbeat 0x8002 on 2026-12-02.
+6. Small: the `p4v3` defaults untested here; `media_clock.c` still carries the
+   DAC8's `dma_depth` plumbing (always 0).
 
 ## Related trees
 - `../esp32p4-aoip-rx` — the DAC8 this came from; its README has the measured
