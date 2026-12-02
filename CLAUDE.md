@@ -94,7 +94,7 @@ not moving.
  PTP (ptpv1, 21) disciplines the                  the TX ring at the clock's index ──┐
  EMAC's own clock = THE device clock                                                 │
                                                  aoip_tx task (23), every 250 us:    │
- esp_timer ISR (250 us) wakes aoip_tx              publish the fast clock, then send ◄┘
+ gptimer ISR  (250 us) wakes aoip_tx              publish the fast clock, then send ◄┘
                                                    every packet that is due ──► EMAC
                                                  lwIP tcpip (18), control plane (5)
 ```
@@ -193,7 +193,26 @@ with one clock.
   the driver pins to the creating core = core 0). Unpinned, at priority 24 it
   hopped to core 1 and held the audio task off ~1 ms. That was *the* cause of
   dropouts at the Prodigy, after hours of chasing other suspects.
-- Nothing above priority 23 on core 1 except ISRs. Do not reintroduce a
+- **The audio task (`aoip_tx`, core 1) is priority 24: strictly above every
+  task on EITHER core** (`AP_PRIO_TX`; emac_rx 23, aoip_ka 22, aoip_rx 21,
+  ptp 20). Highest on its own core is not enough. lwIP guards its pools with
+  one mutex (`SYS_ARCH_PROTECT`), shared by socket users on core 1 and emac_rx
+  on core 0. When emac_rx (then 24) blocked on it, the holder (usually
+  `tx_flows` in `select()`, priority 5) inherited 24; on giving the mutex back
+  it dropped to 5 but **IDF's SMP kernel does not reschedule there**
+  (`xQueueGenericSend` only yields if the woken task belongs on this core and
+  ignores the disinheritance's "yield required"). A priority-5 task then kept
+  core 1 with the audio task ready: wake gaps of 0.5-0.9 ms, once per 5-25
+  minutes -- the reason 0.5 ms latency would not hold. Any new core-0 task
+  that uses sockets must stay below `AP_PRIO_TX`.
+- Safety net: the tick interrupt asks core 1 to reschedule when a wake is
+  still unanswered one period later (`rescued` on the tx status line; it must
+  stay 0 -- a count means the above has found another way in).
+- **The 250 us tick is a GPTimer, not an esp_timer.** The ISR-dispatch
+  esp_timer lost an alarm outright in 2 of 7 boots (within 2 minutes of
+  start-up; core 0 idle, no interrupt for 100 ms until mDNS's 100 ms timer
+  came due, then ~400 callbacks replayed). 100 ms of audio gone each way.
+- Do not reintroduce a
   separate pump task: at 1 ms above the sender it held it off 0.36 ms a tick.
 - Core 0 belongs to receive. Never pin emac_rx to core 1; never put
   socket-using audio tasks on core 1 above tcpip (18) — inherited DAC8 rules.
@@ -202,9 +221,15 @@ with one clock.
 - Diagnostics must not disturb audio: `uxTaskGetSystemState()` suspends the
   scheduler and cost the pump ~9 ms per call. The status task uses
   `vTaskGetInfo()` per task, runs at priority 1 on core 1.
-- To find who is holding a core: sample `xTaskGetCurrentTaskHandleForCore()`
-  from an ISR on the other core (`aoip_tx_hogs()`). This found the pinning bug
-  in one run.
+- To find who is holding a core: from an ISR on the other core, sample
+  `xTaskGetCurrentTaskHandleForCore()` and its priority
+  (`uxTaskPriorityGetFromISR`), the victim's `eTaskGetState()`, and core
+  state through `esp_ipc_isr_call_blocking()` (runs on the other core above
+  critical sections: `mepc`, `port_uxCriticalNesting`, `port_uxInterruptNesting`,
+  the pending-yield register). Take several looks 40 us apart: one look per
+  tick always landed in the USB interrupt, because tick and microframe run
+  almost in step, and that sent the hunt after the wrong suspect for a while.
+  "Task ready, lower task running, no yield pending" = a missed reschedule.
 
 ### ESP32-P4 cache and memory
 - Internal RAM is behind an L1 cache; DMA memory has a **non-cached alias at

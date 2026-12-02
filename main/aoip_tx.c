@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
+#include "driver/gptimer.h"
 #include "esp_private/crosscore_int.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -210,9 +211,9 @@ static volatile int64_t s_isr_t;
 // wakes it has given, the task copies the count when it runs.
 static volatile uint32_t s_isr_seq, s_task_seq;
 
-static void IRAM_ATTR tx_timer_cb(void *arg)
+static bool IRAM_ATTR tx_timer_cb(gptimer_handle_t tm, const gptimer_alarm_event_data_t *ev, void *arg)
 {
-    (void)arg;
+    (void)tm; (void)ev; (void)arg;
     static int64_t last;
     const int64_t t = esp_timer_get_time();
     if (last && (uint32_t)(t - last) > s_st.isr_gap_max_us) s_st.isr_gap_max_us = (uint32_t)(t - last);
@@ -227,7 +228,7 @@ static void IRAM_ATTR tx_timer_cb(void *arg)
     s_isr_seq++;
     BaseType_t hp = pdFALSE;
     vTaskNotifyGiveFromISR(s_tx_task, &hp);
-    if (hp) esp_timer_isr_dispatch_need_yield();
+    return hp == pdTRUE;
 }
 
 static int64_t s_pass_end;
@@ -552,10 +553,23 @@ esp_err_t aoip_tx_start(void)
     // task is still below it and the wake always preempts.
     if (xTaskCreatePinnedToCore(tx_task, "aoip_tx", 4096, NULL, AP_PRIO_TX, &s_tx_task, AP_CORE_CONTROL) != pdPASS)
         return ESP_ERR_NO_MEM;
-    const esp_timer_create_args_t ta = { .callback = tx_timer_cb, .dispatch_method = ESP_TIMER_ISR, .name = "aoip_tx" };
-    esp_timer_handle_t th;
-    ESP_ERROR_CHECK(esp_timer_create(&ta, &th));
-    return esp_timer_start_periodic(th, 250);
+    // THE 250 us TICK IS A HARDWARE TIMER OF ITS OWN, not an esp_timer.
+    // As an ISR-dispatch esp_timer it was seen to miss an alarm outright,
+    // twice in seven boots and both within two minutes of start-up: core 0
+    // idle, no interrupt for 100 ms (until mDNS's 100 ms esp_timer came due
+    // and the list was looked at again), then ~400 callbacks replayed at
+    // once. Audio gone for 100 ms each way. A general-purpose timer with
+    // auto-reload has no list to lose an entry from.
+    const gptimer_config_t tc = { .clk_src = GPTIMER_CLK_SRC_DEFAULT, .direction = GPTIMER_COUNT_UP,
+                                  .resolution_hz = 1000000, .intr_priority = 3 };
+    gptimer_handle_t tm;
+    ESP_ERROR_CHECK(gptimer_new_timer(&tc, &tm));
+    const gptimer_event_callbacks_t cb = { .on_alarm = tx_timer_cb };
+    ESP_ERROR_CHECK(gptimer_register_event_callbacks(tm, &cb, NULL));
+    const gptimer_alarm_config_t ac = { .alarm_count = 250, .reload_count = 0, .flags.auto_reload_on_alarm = true };
+    ESP_ERROR_CHECK(gptimer_set_alarm_action(tm, &ac));
+    ESP_ERROR_CHECK(gptimer_enable(tm));
+    return gptimer_start(tm);
 }
 
 // The flow server: once there is an address.
