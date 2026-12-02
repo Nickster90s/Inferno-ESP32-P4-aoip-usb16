@@ -1,0 +1,534 @@
+#include "aoip_tx.h"
+#include "aoip_wire.h"
+#include "rate.h"
+#include "eth_ts.h"
+#include "media_clock.h"
+#include "audio_out.h"
+
+#include <string.h>
+#include <stdio.h>
+#include "esp_attr.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "lwip/etharp.h"
+#include "lwip/netif.h"
+#include "lwip/sockets.h"
+
+static const char *TAG = "aoip_tx";
+
+// ---------------------------------------------------------------------------
+// Transmit ring: wire order (24-bit big endian), AP_NTX channels per frame,
+// addressed by absolute sample index like the receive ring.
+// ---------------------------------------------------------------------------
+#define TXR_FRAMES   1024                       // 10.7 ms at 96 kHz
+#define TXR_MASK     (TXR_FRAMES - 1)
+#define FRAME_BYTES  (AP_NTX * 3)
+
+static uint8_t (*s_ring)[FRAME_BYTES];
+static volatile int64_t s_w;                    // next index the pump writes; one writer
+static bool s_have_w;
+static uint32_t s_ring_jumps;                  // blocks that did not continue the previous one
+
+// HOW FAR BEHIND THE CLOCK THE DATA IS. The pump delivers a quarter
+// millisecond of host audio at a time, so the sample for "now" does not exist
+// yet; a packet stamped T carries the frame the pump filed under T - TX_DELAY:
+// half a millisecond (it must exceed the send lead plus the time the pump
+// itself takes, ~0.1 ms). The receiver never sees this, the
+// delay is simply part of this device. (It was 2 ms while the pump was a
+// separate 1 ms task.)
+static uint32_t tx_delay_frames(void) { return rate_hz() * 5 / 8000; }   // 0.625 ms: send lead (0.25) + one USB packet (0.125) + 0.25 for a late USB interrupt
+
+// What our channel records advertise. A receiver plays at max(its own
+// setting, this), so this is the floor we impose: a Prodigy set to 0.5 ms ran
+// our flows at 1 ms while this said 1 ms. Our packets reach it within ~0.4 ms
+// of their timestamp (fpp 16 = 0.17 ms + up to 0.25 ms of sender period) --
+// but about once in five minutes the audio task is held off ~0.5 ms and a
+// packet arrives at ~0.6-0.8 ms. At 0.5 ms the Prodigy then drops 1-2 packets
+// per flow; 0.75 ms covers it. Lower this only after that hold-off is found.
+uint32_t aoip_tx_latency_ns(void) { return 750000; }
+uint16_t aoip_tx_fpp_max(void) { return (uint16_t)(rate_hz() / 6000); }   // 8 at 48k, 16 at 96k: 167 us
+void aoip_tx_channel_name(uint16_t ch1, char *out, uint32_t cap) { snprintf(out, cap, "%02u", (unsigned)ch1); }
+
+void aoip_tx_write(const uint8_t *le24, uint32_t nframes, uint64_t now)
+{
+    if (!s_ring) return;
+    // These frames are the ones that END at `now`. In steady state that is
+    // exactly where the last block stopped. After a hiccup it is not, and the
+    // index must follow the clock, not the count of frames written: the first
+    // version only added nframes, fell 9 ms behind after one late tick and
+    // then sent silence for good ("not written yet") while every counter
+    // looked healthy.
+    int64_t w = s_w;
+    const int64_t start = (int64_t)now - (int64_t)nframes;
+    if (!s_have_w) { w = start; s_have_w = true; }
+    if (start != w) {
+        const int64_t gap = start - w;
+        if (gap > 0 && gap < TXR_FRAMES)
+            for (int64_t i = w; i < start; i++) memset(s_ring[(uint64_t)i & TXR_MASK], 0, FRAME_BYTES);
+        s_ring_jumps++;
+        w = start;
+    }
+    for (uint32_t f = 0; f < nframes; f++) {
+        uint8_t *row = s_ring[(uint64_t)(w + f) & TXR_MASK];
+        if (!le24) { memset(row, 0, FRAME_BYTES); continue; }
+        const uint8_t *s = le24 + (size_t)f * FRAME_BYTES;
+        for (int c = 0; c < AP_NTX; c++, s += 3, row += 3) { row[0] = s[2]; row[1] = s[1]; row[2] = s[0]; }
+    }
+    s_w = w + nframes;
+}
+
+// Host not playing: the flows carry silence. Zero everything up to `now`.
+void aoip_tx_silence_to(uint64_t now)
+{
+    if (!s_ring) return;
+    int64_t w = s_w;
+    if (!s_have_w || (int64_t)now - w > TXR_FRAMES || (int64_t)now < w - TXR_FRAMES) { w = (int64_t)now - 64; s_have_w = true; }
+    for (; w < (int64_t)now; w++) memset(s_ring[(uint64_t)w & TXR_MASK], 0, FRAME_BYTES);
+    s_w = w;
+}
+
+// The same, at an index the caller supplies: the USB packet hook files each
+// host packet where the PTP timeline says it belongs (audio_out.c). ISR context.
+void IRAM_ATTR aoip_tx_write_at(const uint8_t *le24, uint32_t nframes, int64_t idx)
+{
+    if (!s_ring) return;
+    int64_t w = s_w;
+    if (!s_have_w) { w = idx; s_have_w = true; }
+    if (idx != w) {
+        const int64_t gap = idx - w;
+        if (gap > 0 && gap < TXR_FRAMES)
+            for (int64_t i = w; i < idx; i++) memset(s_ring[(uint64_t)i & TXR_MASK], 0, FRAME_BYTES);
+        s_ring_jumps++;
+    }
+    for (uint32_t f = 0; f < nframes; f++) {
+        uint8_t *row = s_ring[(uint64_t)(idx + f) & TXR_MASK];
+        const uint8_t *s = le24 + (size_t)f * FRAME_BYTES;
+        for (int c = 0; c < AP_NTX; c++, s += 3, row += 3) { row[0] = s[2]; row[1] = s[1]; row[2] = s[0]; }
+    }
+    s_w = idx + nframes;
+}
+
+// ---------------------------------------------------------------------------
+// Flows
+// ---------------------------------------------------------------------------
+#define HDR_LEN (14 + 20 + 8 + AOIP_AUDIO_HDR_LEN)
+
+typedef struct {
+    volatile bool in_use, live;                 // live: MAC known, header built
+    uint32_t peer_ip, dst_ip;                   // host order
+    uint16_t dst_port, cookie;
+    uint8_t  nslots, ch[AP_MAX_CH_PER_FLOW];    // 1-based tx channel per slot, 0 = silence
+    uint16_t fpp, pay_len;
+    uint8_t  hdr[HDR_LEN];
+    bool     started;
+    int64_t  next_ts;                           // timestamp of the next packet
+    uint32_t sec, sub;                          // the same, as it goes on the wire
+    int64_t  last_seen_us;
+    uint32_t packets, errors;
+} tx_flow_t;
+
+static tx_flow_t s_flow[AP_TX_MAX_FLOWS];
+static aoip_tx_stats_t s_st;
+static TaskHandle_t s_tx_task;
+static volatile int32_t s_lead_frames;        // see tx_task; bench-settable (telemetry "T<us>")
+
+void aoip_tx_set_lead_us(uint32_t us)
+{
+    uint32_t max_us = 300;                      // beyond TX_DELAY minus the pump's run time every packet is silence
+    if (us > max_us) us = max_us;
+    s_lead_frames = (int32_t)((uint64_t)us * rate_hz() / 1000000);
+}
+uint32_t aoip_tx_get_lead_us(void) { return (uint32_t)((uint64_t)s_lead_frames * 1000000 / rate_hz()); }
+static uint16_t s_cookie;
+
+int aoip_tx_describe(char *out, int cap)
+{
+    int o = 0;
+    for (int i = 0; i < AP_TX_MAX_FLOWS && o < cap - 60; i++) {
+        const tx_flow_t *f = &s_flow[i];
+        if (!f->in_use) continue;
+        o += snprintf(out + o, cap - o, "[%d:%s ch%u.. x%u fpp%u ->:%u sent %u err %u] ", i, f->live ? "live" : "arp",
+                      f->ch[0], f->nslots, f->fpp, f->dst_port, (unsigned)f->packets, (unsigned)f->errors);
+    }
+    if (!o && cap) out[0] = 0;
+    return o;
+}
+
+void aoip_tx_get_stats(aoip_tx_stats_t *out)
+{
+    *out = s_st;
+    uint32_t n = 0;
+    for (int i = 0; i < AP_TX_MAX_FLOWS; i++) if (s_flow[i].in_use && s_flow[i].live) n++;
+    out->flows = n;
+    out->ring_jumps = s_ring_jumps;
+    s_st.burst_max = 0; s_st.wake_gap_max_us = 0; s_st.send_max_us = 0; s_st.isr_gap_max_us = 0; s_st.pass_max_us = 0; s_st.wake_latency_max_us = 0;
+}
+
+static uint16_t ip_csum(const uint8_t *p, int n)
+{
+    uint32_t s = 0;
+    for (int i = 0; i < n; i += 2) s += (uint32_t)(p[i] << 8 | p[i + 1]);
+    while (s >> 16) s = (s & 0xffff) + (s >> 16);
+    return (uint16_t)~s;
+}
+
+static void build_header(tx_flow_t *f, const uint8_t dmac[6])
+{
+    esp_netif_ip_info_t ip;
+    esp_netif_get_ip_info(eth_ts_netif(), &ip);
+    f->pay_len = (uint16_t)(f->nslots * f->fpp * 3);
+    uint8_t *h = f->hdr;
+    memset(h, 0, HDR_LEN);
+    memcpy(h, dmac, 6); memcpy(h + 6, eth_ts_mac(), 6); h[12] = 0x08;
+    uint8_t *iph = h + 14;
+    uint16_t iplen = (uint16_t)(20 + 8 + AOIP_AUDIO_HDR_LEN + f->pay_len);
+    iph[0] = 0x45; iph[1] = 0xB8;                               // DSCP EF
+    dw_wr16(iph + 2, iplen);
+    iph[6] = 0x40;                                              // DF, id 0: checksum is constant
+    iph[8] = 64; iph[9] = 17;
+    memcpy(iph + 12, &ip.ip.addr, 4);
+    dw_wr32(iph + 16, f->dst_ip);
+    dw_wr16(iph + 10, ip_csum(iph, 20));
+    uint8_t *udp = iph + 20;
+    dw_wr16(udp, AP_TX_SRC_PORT);
+    dw_wr16(udp + 2, f->dst_port);
+    dw_wr16(udp + 4, (uint16_t)(8 + AOIP_AUDIO_HDR_LEN + f->pay_len));
+    udp[8] = AOIP_AUDIO_MAGIC;
+}
+
+// ---------------------------------------------------------------------------
+// Transmit task: every 250 us, send what the clock has made due.
+// ---------------------------------------------------------------------------
+static volatile int64_t s_isr_t;
+
+static void IRAM_ATTR tx_timer_cb(void *arg)
+{
+    (void)arg;
+    static int64_t last;
+    const int64_t t = esp_timer_get_time();
+    if (last && (uint32_t)(t - last) > s_st.isr_gap_max_us) s_st.isr_gap_max_us = (uint32_t)(t - last);
+    last = t;
+    s_isr_t = t;
+    BaseType_t hp = pdFALSE;
+    vTaskNotifyGiveFromISR(s_tx_task, &hp);
+    if (hp) esp_timer_isr_dispatch_need_yield();
+}
+
+static int64_t s_pass_end;
+
+static void tx_task(void *arg)
+{
+    (void)arg;
+    static uint8_t pkt[HDR_LEN + AP_MAX_CH_PER_FLOW * 64 * 3] __attribute__((aligned(4)));
+    const uint32_t rate = rate_hz();
+    const int64_t  delay = tx_delay_frames();
+    // SEND LEAD. A packet is nominally due when the clock reaches its
+    // timestamp + fpp. This task wakes every 250 us and was measured waking up
+    // to 0.65 ms late, with single sends blocked up to 0.3 ms: sent "on time"
+    // the worst packets reached a Prodigy too late (zeros in runs of 16..192
+    // samples, the last flow in send order worst). The data is there 2 ms
+    // before its timestamp (TX_DELAY), so packets leave one wake period early
+    // instead: 0..250 us ahead of nominal when all is well.
+    s_lead_frames = (int32_t)(rate / 4000);
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        {   // how late did this wake come, and where did the last pass spend its time?
+            static int64_t last;
+            const int64_t t = esp_timer_get_time();
+            if (last && (uint32_t)(t - last) > s_st.wake_gap_max_us) s_st.wake_gap_max_us = (uint32_t)(t - last);
+            if (s_pass_end && (uint32_t)(s_pass_end - last) > s_st.pass_max_us) s_st.pass_max_us = (uint32_t)(s_pass_end - last);
+            const uint32_t lat = (uint32_t)(t - s_isr_t);       // timer interrupt -> this task running
+            if (lat > s_st.wake_latency_max_us && lat < 100000) s_st.wake_latency_max_us = lat;
+            last = t;
+        }
+        audio_out_pump();                       // USB <-> rings, one block; then send what is due
+        uint64_t now_u;
+        if (!s_have_w || !mclk_now_samples(&now_u)) continue;
+        const int64_t now = (int64_t)now_u;
+
+        // (Re)place each flow on the timeline.
+        uint32_t burst[AP_TX_MAX_FLOWS] = {0};
+        for (int i = 0; i < AP_TX_MAX_FLOWS; i++) {
+            tx_flow_t *f = &s_flow[i];
+            if (!f->in_use || !f->live) { f->started = false; continue; }
+            const int64_t fpp = f->fpp;
+            int64_t lag = now - f->next_ts;
+            if (!f->started || lag > (int64_t)rate / 50 || lag < -(int64_t)rate / 50) {
+                if (f->started) s_st.resyncs++;
+                f->next_ts = now - now % fpp;               // packets start on multiples of fpp
+                f->sec = (uint32_t)(f->next_ts / rate);
+                f->sub = (uint32_t)(f->next_ts % rate);
+                f->started = true;
+            }
+        }
+
+        // SEND IN ROUNDS, one packet per flow per round, and only a little
+        // more than one wake's worth per flow. After a late wake the first
+        // version emptied each flow's whole backlog back to back (flow 0's six
+        // packets, then flow 1's...): 16-24 frames at line rate where the
+        // receiver normally sees one per flow every 167 us. A Prodigy dropped
+        // part of such a burst -- zeros in runs of 2-6 packets, later flows
+        // worse, and no amount of send lead helped. A backlog now drains over
+        // the next few wakes instead.
+        bool more = true;
+        for (int round = 0; more && round < 6; round++) {
+            more = false;
+            for (int i = 0; i < AP_TX_MAX_FLOWS; i++) {
+                tx_flow_t *f = &s_flow[i];
+                if (!f->in_use || !f->live || !f->started) continue;
+                const int64_t fpp = f->fpp;
+                const uint32_t cap = (uint32_t)((rate / 4000 + fpp - 1) / fpp) + 1;   // one wake's worth + 1
+                if (burst[i] >= cap || now + s_lead_frames - (f->next_ts + fpp) < 0) continue;
+
+                memcpy(pkt, f->hdr, HDR_LEN);
+                dw_wr32(pkt + 14 + 20 + 8 + 1, f->sec);
+                dw_wr32(pkt + 14 + 20 + 8 + 5, f->sub);
+
+                uint8_t *d = pkt + HDR_LEN;
+                const int64_t src = f->next_ts - delay;
+                int64_t w; do { w = s_w; } while (w != s_w);
+                if (src + fpp > w || w - src > TXR_FRAMES) {
+                    memset(d, 0, f->pay_len);               // not written yet, or overwritten
+                    s_st.underruns++;
+                } else {
+                    for (int64_t fr = 0; fr < fpp; fr++) {
+                        const uint8_t *row = s_ring[(uint64_t)(src + fr) & TXR_MASK];
+                        for (int s = 0; s < f->nslots; s++, d += 3) {
+                            const uint8_t c = f->ch[s];
+                            if (c) { const uint8_t *p = row + (c - 1) * 3; d[0] = p[0]; d[1] = p[1]; d[2] = p[2]; }
+                            else   { d[0] = d[1] = d[2] = 0; }
+                        }
+                    }
+                }
+
+                const int64_t t0 = esp_timer_get_time();
+                if (eth_ts_raw_tx(pkt, HDR_LEN + f->pay_len) == ESP_OK) { s_st.packets++; f->packets++; }
+                else { s_st.send_errors++; f->errors++; }
+                const uint32_t dt = (uint32_t)(esp_timer_get_time() - t0);
+                s_st.send_us_sum += dt;
+                if (dt > s_st.send_max_us) s_st.send_max_us = dt;
+
+                f->next_ts += fpp;
+                f->sub += (uint32_t)fpp;
+                if (f->sub >= rate) { f->sub -= rate; f->sec++; }
+                if (++burst[i] > s_st.burst_max) s_st.burst_max = burst[i];
+                more = true;
+            }
+        }
+        s_pass_end = esp_timer_get_time();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flow server (port 4455) and the keepalive sink
+// ---------------------------------------------------------------------------
+#define FLOW_TIMEOUT_US   (30 * 1000000LL)
+
+typedef struct { uint32_t ip; uint8_t mac[6]; bool found; } arp_q_t;
+
+static esp_err_t arp_cb(void *ctx)
+{
+    arp_q_t *q = ctx;
+    struct netif *n = netif_default;
+    if (!n) return ESP_OK;
+    ip4_addr_t a = { .addr = htonl(q->ip) };
+    struct eth_addr *eth; const ip4_addr_t *ipr;
+    if (etharp_find_addr(n, &a, &eth, &ipr) >= 0) { memcpy(q->mac, eth->addr, 6); q->found = true; }
+    else etharp_query(n, &a, NULL);
+    return ESP_OK;
+}
+
+static void resolve_pending(void)
+{
+    for (int i = 0; i < AP_TX_MAX_FLOWS; i++) {
+        tx_flow_t *f = &s_flow[i];
+        if (!f->in_use || f->live) continue;
+        arp_q_t q = { .ip = f->dst_ip };
+        esp_netif_tcpip_exec(arp_cb, &q);
+        if (!q.found) continue;
+        build_header(f, q.mac);
+        f->started = false;
+        f->live = true;
+        ESP_LOGI(TAG, "flow %d live: %u slots, fpp %u -> %u.%u.%u.%u:%u (%u pps)", i, f->nslots, f->fpp,
+                 (unsigned)(f->dst_ip >> 24), (unsigned)((f->dst_ip >> 16) & 255),
+                 (unsigned)((f->dst_ip >> 8) & 255), (unsigned)(f->dst_ip & 255), f->dst_port,
+                 (unsigned)(rate_hz() / f->fpp));
+    }
+}
+
+static void set_slots(tx_flow_t *f, const uint8_t *ids, uint32_t n, uint32_t avail)
+{
+    for (uint32_t k = 0; k < AP_MAX_CH_PER_FLOW; k++) {
+        uint16_t c = (k < n && 2 * k + 2 <= avail) ? dw_rd16(ids + 2 * k) : 0;
+        f->ch[k] = (uint8_t)(c <= AP_NTX ? c : 0);
+    }
+}
+
+static tx_flow_t *by_handle(const uint8_t *h, uint32_t len)
+{
+    if (len < 6) return NULL;
+    uint32_t idx = dw_rd32(h);
+    if (idx >= AP_TX_MAX_FLOWS || !s_flow[idx].in_use || s_flow[idx].cookie != dw_rd16(h + 4)) return NULL;
+    return &s_flow[idx];
+}
+
+static uint32_t handle_request(const uint8_t *req, uint32_t len, uint32_t peer_ip, uint8_t *out)
+{
+    const uint16_t op = dw_rd16(req + 6);
+    const uint8_t *c = req + DRR_HDR_LEN;
+    const uint32_t clen = len - DRR_HDR_LEN;
+    uint16_t code = DRR_CODE_OK;
+    uint32_t n = DRR_HDR_LEN;
+
+    if (op == DFC_OP_REQUEST && clen > 16) {
+        s_st.requests++;
+        const uint32_t rate = dw_rd32(c + 2), bits = dw_rd32(c + 6);
+        const uint16_t nch = dw_rd16(c + 12), rdo = dw_rd16(c + 14);
+        const uint32_t fo = 16u + (uint32_t)nch * 2u + 6u;
+        const uint16_t fpp = fo + 2 <= clen ? dw_rd16(c + fo) : 0;
+        uint32_t dst = 0; uint16_t dport = 0;
+        if (rdo >= DRR_HDR_LEN && (uint32_t)rdo + 8 <= len) { dport = dw_rd16(req + rdo + 2); dst = dw_rd32(req + rdo + 4); }
+
+        if (rate != rate_hz() || bits != AP_BITS_PER_SAMPLE) code = DRR_ERR_RATE_MISMATCH;
+        else if (!fpp || fpp > 64 || !nch || nch > AP_MAX_CH_PER_FLOW || !dst || !dport) code = DRR_ERR_RATE_MISMATCH;
+        else {
+            // The same destination socket again is the SAME flow being
+            // refreshed, not a new one (FPGA project dante_tx.c).
+            tx_flow_t *f = NULL;
+            for (int i = 0; i < AP_TX_MAX_FLOWS && !f; i++)
+                if (s_flow[i].in_use && s_flow[i].peer_ip == peer_ip &&
+                    s_flow[i].dst_ip == dst && s_flow[i].dst_port == dport) f = &s_flow[i];
+            const bool fresh = !f;
+            for (int i = 0; i < AP_TX_MAX_FLOWS && !f; i++) if (!s_flow[i].in_use) f = &s_flow[i];
+            if (!f) code = DRR_ERR_TOO_MANY_FLOWS;
+            else {
+                if (fresh || f->fpp != fpp || f->nslots != nch) {
+                    f->live = false;                    // header is rebuilt by resolve_pending()
+                    f->in_use = false;
+                    f->peer_ip = peer_ip; f->dst_ip = dst; f->dst_port = dport;
+                    f->fpp = fpp; f->nslots = (uint8_t)nch;
+                    f->cookie = ++s_cookie; f->packets = 0;
+                }
+                set_slots(f, c + 16, nch, clen - 16);
+                f->last_seen_us = esp_timer_get_time();
+                f->in_use = true;
+                dw_wr32(out + n, (uint32_t)(f - s_flow)); n += 4;
+                dw_wr16(out + n, f->cookie);             n += 2;
+                if (fresh)
+                    ESP_LOGI(TAG, "flow %d requested by %u.%u.%u.%u: %u slots [%u %u %u %u %u %u %u %u] fpp %u",
+                             (int)(f - s_flow), (unsigned)(peer_ip >> 24), (unsigned)((peer_ip >> 16) & 255),
+                             (unsigned)((peer_ip >> 8) & 255), (unsigned)(peer_ip & 255), nch,
+                             f->ch[0], f->ch[1], f->ch[2], f->ch[3], f->ch[4], f->ch[5], f->ch[6], f->ch[7], fpp);
+            }
+        }
+        if (code != DRR_CODE_OK) {
+            s_st.refused++;
+            ESP_LOGW(TAG, "flow request refused 0x%04x: %u Hz %u bit, %u slots, fpp %u", code,
+                     (unsigned)rate, (unsigned)bits, nch, fpp);
+        }
+    } else if (op == DFC_OP_UPDATE) {
+        tx_flow_t *f = by_handle(c, clen);
+        if (!f) code = DRR_ERR_FLOW_EXPIRED;
+        else {
+            s_st.updates++;
+            f->last_seen_us = esp_timer_get_time();
+            // With a channel list of the SAME length this is a remap; a bare
+            // handle is the keepalive.
+            if (clen >= 8 && dw_rd16(c + 6) == f->nslots) set_slots(f, c + 8, f->nslots, clen - 8);
+        }
+    } else if (op == DFC_OP_STOP) {
+        tx_flow_t *f = by_handle(c, clen);
+        if (f) {
+            ESP_LOGI(TAG, "flow %d stopped by the receiver after %u packets", (int)(f - s_flow), (unsigned)f->packets);
+            f->live = false; f->in_use = false;
+            s_st.stops++;
+        }
+    } else {
+        code = DRR_ERR_FLOW_EXPIRED;                    // unknown, but ANSWERED
+    }
+
+    drr_put_header(out, dw_rd16(req), dw_rd16(req + 4), op, code, (uint16_t)n);
+    return n;
+}
+
+static int udp_bind(uint16_t port)
+{
+    int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_ANY) };
+    if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof(a)) != 0) { ESP_LOGE(TAG, "bind %u failed", port); return -1; }
+    return s;
+}
+
+static void server_task(void *arg)
+{
+    (void)arg;
+    const int fs = udp_bind(AOIP_PORT_FLOWS), ks = udp_bind(AP_TX_SRC_PORT);
+    static uint8_t in[600], out[64];
+    ESP_LOGI(TAG, "flow server on %u, %d channels, flows leave from port %u", AOIP_PORT_FLOWS, AP_NTX, AP_TX_SRC_PORT);
+    for (;;) {
+        fd_set r; FD_ZERO(&r);
+        if (fs >= 0) FD_SET(fs, &r);
+        if (ks >= 0) FD_SET(ks, &r);
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 20000 };
+        int rc = select((fs > ks ? fs : ks) + 1, &r, NULL, NULL, &tv);
+        if (rc > 0 && fs >= 0 && FD_ISSET(fs, &r)) {
+            struct sockaddr_in from; socklen_t fl = sizeof(from);
+            int n = recvfrom(fs, in, sizeof(in), 0, (struct sockaddr *)&from, &fl);
+            if (n >= DRR_HDR_LEN && dw_rd16(in + 8) == 0) {
+                uint32_t m = handle_request(in, (uint32_t)n, ntohl(from.sin_addr.s_addr), out);
+                sendto(fs, out, m, 0, (struct sockaddr *)&from, fl);
+            }
+        }
+        if (rc > 0 && ks >= 0 && FD_ISSET(ks, &r)) {
+            // Receivers keep a flow alive with small packets from their audio
+            // port to ours. Reading them here also keeps lwIP from answering
+            // each one with an ICMP port-unreachable.
+            struct sockaddr_in from; socklen_t fl = sizeof(from);
+            while (recvfrom(ks, in, sizeof(in), MSG_DONTWAIT, (struct sockaddr *)&from, &fl) > 0) {
+                const uint32_t ip = ntohl(from.sin_addr.s_addr); const uint16_t port = ntohs(from.sin_port);
+                for (int i = 0; i < AP_TX_MAX_FLOWS; i++)
+                    if (s_flow[i].in_use && s_flow[i].dst_ip == ip && s_flow[i].dst_port == port)
+                        s_flow[i].last_seen_us = esp_timer_get_time();
+                s_st.keepalives_rx++;
+            }
+        }
+        resolve_pending();
+        const int64_t t = esp_timer_get_time();
+        for (int i = 0; i < AP_TX_MAX_FLOWS; i++) {
+            tx_flow_t *f = &s_flow[i];
+            if (f->in_use && t - f->last_seen_us > FLOW_TIMEOUT_US) {
+                ESP_LOGW(TAG, "flow %d expired: nothing from the receiver for %d s (%u packets sent)",
+                         i, (int)(FLOW_TIMEOUT_US / 1000000), (unsigned)f->packets);
+                f->live = false; f->in_use = false;
+                s_st.expired++;
+            }
+        }
+    }
+}
+
+// The audio task and its 250 us timer: pump + sender. Needs no address.
+esp_err_t aoip_tx_start(void)
+{
+    s_ring = heap_caps_calloc(TXR_FRAMES, FRAME_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!s_ring) return ESP_ERR_NO_MEM;
+
+    // Core 1: core 0 belongs to emac_rx (16 receive channels at 96 kHz are
+    // 24 000 packets/s there).
+    if (xTaskCreatePinnedToCore(tx_task, "aoip_tx", 4096, NULL, 23, &s_tx_task, AP_CORE_CONTROL) != pdPASS)
+        return ESP_ERR_NO_MEM;
+    const esp_timer_create_args_t ta = { .callback = tx_timer_cb, .dispatch_method = ESP_TIMER_ISR, .name = "aoip_tx" };
+    esp_timer_handle_t th;
+    ESP_ERROR_CHECK(esp_timer_create(&ta, &th));
+    return esp_timer_start_periodic(th, 250);
+}
+
+// The flow server: once there is an address.
+esp_err_t aoip_tx_start_server(void)
+{
+    return xTaskCreatePinnedToCore(server_task, "tx_flows", 6144, NULL, AP_PRIO_CONTROL, NULL, AP_CORE_CONTROL) == pdPASS
+           ? ESP_OK : ESP_ERR_NO_MEM;
+}

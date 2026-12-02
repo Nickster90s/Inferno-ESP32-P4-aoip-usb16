@@ -1,0 +1,12 @@
+# The audio path runs from RAM. From flash, the code shares the cache with
+# PSRAM data and the control plane; after a burst of rarely-run code (the 3 s
+# announcements, mDNS) the next pass of the audio task had to be fetched again
+# and took 0.7-0.9 ms instead of 0.2.
+[mapping:usb16_audio]
+archive: libmain.a
+entries:
+    aoip_tx (noflash)
+    audio_out (noflash)
+    jitterbuf (noflash)
+    media_clock (noflash)
+    aoip_rx (noflash)
