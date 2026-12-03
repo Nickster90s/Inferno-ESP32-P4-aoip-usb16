@@ -77,11 +77,13 @@
 // Receive latency: how far behind the PTP timeline the capture side reads the
 // ring. A packet stamped T must have arrived by T + latency.
 //
-// 0.75 ms, measured against a Prodigy at 96 kHz (fpp 8). 500 us is the
-// minimum the controller may set (rate.c) and is not clean yet -- see the
-// project CLAUDE.md, "Measured state" and "Open work". NVS overrides this
-// default once the controller has set a value.
-#define AP_LATENCY_US_DEFAULT   750
+// 0.5 ms, measured against a Prodigy at 96 kHz (fpp 8): 5 minutes bit-exact,
+// and a packet was never less than 18 frames (0.19 ms) ahead of the read
+// position in that run or in a 10-minute one (status line "tightest margin").
+// It is also the minimum the controller may set (rate.c). If "partial-late
+// frames" ever counts, raise it to 750 here or from the controller. NVS
+// overrides this default once the controller has set a value.
+#define AP_LATENCY_US_DEFAULT   500
 #define AP_LATENCY_US_MAX       10000
 
 // ---------------------------------------------------------------------------

@@ -159,28 +159,26 @@ not moving.
 | TX_DELAY | 60 frames = 0.625 ms (lead + one packet + 0.25 ms) | `tx_delay_frames()` |
 | Latency we advertise on our TX channels | 0.5 ms (a receiver plays at max(own, this)) | `aoip_tx_latency_ns()` |
 | Send lead | 24 frames = 0.25 ms, max 0.3 ms | `s_lead_frames` |
-| Receive latency default | 0.75 ms (min 0.5 ms; NVS overrides) | `AP_LATENCY_US_DEFAULT`, `rate.c` |
+| Receive latency default | 0.5 ms (also the minimum; NVS overrides) | `AP_LATENCY_US_DEFAULT`, `rate.c` |
 | Receive ring / TX ring | 2048 / 1024 frames | `AP_RING_FRAMES`, `TXR_FRAMES` |
 | EMAC descriptors | 48 RX, 20 TX, 1600-byte buffers | `sdkconfig.defaults` |
 | RX interrupt watchdog | 44 (~62 us) | `eth_ts.c` |
 
 Device-added latency now: about **0.6 ms** USB→network (TX_DELAY), and one to
 two USB microframes (**0.13–0.25 ms**) on top of the receive latency setting
-(0.75 ms) network→USB. The Prodigy (own setting 0.5 ms) runs our flows at
+(0.5 ms) network→USB. The Prodigy (own setting 0.5 ms) runs our flows at
 0.5 ms. Derived from the design and the regulated level, not yet measured
 with one clock.
 
 ### Measured state (2026-12-02, through the Prodigy, 16x16 @ 96 kHz)
-- **Settings: advertise 0.5 ms, receive 0.75 ms.** 5-minute loop: all 16
+- **Settings: advertise 0.5 ms, receive 0.5 ms.** 5-minute loop: all 16
   channels bit-exact, 0 bad samples of 460.8 million, 0 slips; the Prodigy
-  sees our packets at most 0.34 ms after their timestamp, 0 missed; we miss 0
-  of its packets.
+  sees our packets at most 0.43 ms after their timestamp, 0 missed; we miss 0
+  of its packets, 0 late.
 - Receive margin (status line "tightest margin": frames a packet is ahead of
-  the read position; 72 = the whole 0.75 ms): never below 42 in 20 minutes.
-  At 0.5 ms receive (48 frames) it was never below 19 in 10 minutes, with 0
-  late and 0 missed on the board's counters -- but that run's bit comparison
-  was lost (the analysis job was stopped for memory), so 0.75 ms stays the
-  default until a 0.5 ms run has been compared.
+  the read position; 48 = the whole 0.5 ms): never below 18 in that run, 19
+  in a 10-minute run. At 0.75 ms it was never below 42 of 72 in 20 minutes --
+  the fallback if "partial-late frames" ever counts.
 - Audio task wake gap: at most ~350 us (it was up to 890 us once per 5-25
   minutes before the priority fix, see "Tasks").
 - Load: 24 000 packets/s each way. Core 0: emac_rx 27 %. Core 1: aoip_tx 44 %
@@ -381,9 +379,9 @@ with one clock.
    `esp_cache_msync` timed for 64 / 1536 / 9600 bytes first.
 2. Measure true round-trip latency with one clock (a single duplex ALSA
    client, or `jack_iodelay`); the figures above are derived, not measured.
-3. Receive latency 0.5 ms as the default: looks clean on the counters (see
-   "Measured state"); needs one bit-compared run. Mind the PC's memory: a
-   10-minute `looptest.py` holds the whole signal in RAM.
+3. (Done 2026-12-03: receive default is 0.5 ms.) The Prodigy sees our packets
+   up to 0.43 ms after their timestamp against its 0.5 ms: the thinner margin
+   is now on the transmit side.
 4. Soaks of hours; other hosts (macOS, Windows — shared mode stops at 8
    channels); 48 kHz re-test; the v3 chip build.
 5. Needs the user: Dante Controller's view of the 16 TX channels (ARC
