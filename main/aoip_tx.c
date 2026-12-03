@@ -713,6 +713,16 @@ static void server_task(void *arg)
         const int64_t t = esp_timer_get_time();
         for (int i = 0; i < AP_TX_MAX_FLOWS; i++) {
             tx_flow_t *f = &s_flow[i];
+            // The latency mode went down (1 ms -> 0.5 ms): a flow with the big
+            // packets of the 1 ms mode would now arrive too late at its
+            // receiver. End it; the receiver's next refresh gets "expired" and
+            // it asks again with a packet size that fits.
+            if (f->in_use && !f->mcast && f->fpp > aoip_tx_fpp_max()) {
+                ESP_LOGW(TAG, "flow %d ended: fpp %u is above the %u this latency mode offers", i, f->fpp, aoip_tx_fpp_max());
+                f->live = false; f->in_use = false;
+                s_st.expired++;
+                continue;
+            }
             if (f->in_use && !f->mcast && t - f->last_seen_us > FLOW_TIMEOUT_US) {
                 ESP_LOGW(TAG, "flow %d expired: nothing from the receiver for %d s (%u packets sent)",
                          i, (int)(FLOW_TIMEOUT_US / 1000000), (unsigned)f->packets);
