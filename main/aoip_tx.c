@@ -51,8 +51,15 @@ static uint32_t tx_delay_frames(void) { return rate_hz() * 5 / 8000; }   // 0.62
 // but about once in five minutes the audio task is held off ~0.5 ms and a
 // packet arrives at ~0.6-0.8 ms. At 0.5 ms the Prodigy then drops 1-2 packets
 // per flow; 0.75 ms covers it. Lower this only after that hold-off is found.
-uint32_t aoip_tx_latency_ns(void) { return 500000; }
-uint16_t aoip_tx_fpp_max(void) { return (uint16_t)(rate_hz() / 6000); }   // 8 at 48k, 16 at 96k: 167 us
+// Two modes, chosen by the device latency setting (aoip_tx.h).
+static bool mode_1ms(void) { return mclk_get_config_latency_us() >= 1000; }
+uint32_t aoip_tx_max_unicast(void) { return mode_1ms() ? AP_TX_MAX_UNICAST : 4; }
+uint32_t aoip_tx_latency_ns(void) { return mode_1ms() ? 1000000 : 500000; }
+// Largest packet we offer: 167 us (8 frames at 48k, 16 at 96k), or 0.5 ms in
+// the 1 ms mode (24 / 48): 2000 packets/s per flow, so 16 flows fit.
+uint16_t aoip_tx_fpp_max(void) { return (uint16_t)(rate_hz() / (mode_1ms() ? 2000 : 6000)); }
+// Multicast flows always use the small packet, so a receiver at 0.5 ms can use them.
+static uint16_t mcast_fpp(void) { return (uint16_t)(rate_hz() / 6000); }
 void aoip_tx_channel_name(uint16_t ch1, char *out, uint32_t cap) { snprintf(out, cap, "%02u", (unsigned)ch1); }
 
 void aoip_tx_write(const uint8_t *le24, uint32_t nframes, uint64_t now)
@@ -145,6 +152,8 @@ void aoip_tx_take_peaks_hb(uint32_t out[AP_NTX])
 
 typedef struct {
     volatile bool in_use, live;                 // live: MAC known, header built
+    bool     mcast;                             // a multicast flow: no receiver, never expires
+    uint16_t bundle;                            // ... and its id
     uint32_t peer_ip, dst_ip;                   // host order
     uint16_t dst_port, cookie;
     uint8_t  nslots, ch[AP_MAX_CH_PER_FLOW];    // 1-based tx channel per slot, 0 = silence
@@ -184,7 +193,7 @@ int aoip_tx_describe(char *out, int cap)
     for (int i = 0; i < AP_TX_MAX_FLOWS && o < cap - 60; i++) {
         const tx_flow_t *f = &s_flow[i];
         if (!f->in_use) continue;
-        o += snprintf(out + o, cap - o, "[%d:%s ch%u.. x%u fpp%u ->:%u sent %u err %u] ", i, f->live ? "live" : "arp",
+        o += snprintf(out + o, cap - o, "[%d:%s ch%u.. x%u fpp%u ->:%u sent %u err %u] ", i, f->mcast ? "mcast" : f->live ? "live" : "arp",
                       f->ch[0], f->nslots, f->fpp, f->dst_port, (unsigned)f->packets, (unsigned)f->errors);
     }
     if (!o && cap) out[0] = 0;
@@ -404,7 +413,7 @@ static void resolve_pending(void)
 {
     for (int i = 0; i < AP_TX_MAX_FLOWS; i++) {
         tx_flow_t *f = &s_flow[i];
-        if (!f->in_use || f->live) continue;
+        if (!f->in_use || f->live || f->mcast) continue;
         arp_q_t q = { .ip = f->dst_ip };
         esp_netif_tcpip_exec(arp_cb, &q);
         if (!q.found) continue;
@@ -441,7 +450,7 @@ static tx_flow_t *by_handle(const uint8_t *h, uint32_t len)
 {
     if (len < 6) return NULL;
     uint32_t idx = dw_rd32(h);
-    if (idx >= AP_TX_MAX_FLOWS || !s_flow[idx].in_use || s_flow[idx].cookie != dw_rd16(h + 4)) return NULL;
+    if (idx >= AP_TX_MAX_FLOWS || !s_flow[idx].in_use || s_flow[idx].mcast || s_flow[idx].cookie != dw_rd16(h + 4)) return NULL;
     return &s_flow[idx];
 }
 
@@ -469,15 +478,25 @@ static uint32_t handle_request(const uint8_t *req, uint32_t len, uint32_t peer_i
             // refreshed, not a new one (FPGA project dante_tx.c).
             tx_flow_t *f = NULL;
             for (int i = 0; i < AP_TX_MAX_FLOWS && !f; i++)
-                if (s_flow[i].in_use && s_flow[i].peer_ip == peer_ip &&
+                if (s_flow[i].in_use && !s_flow[i].mcast && s_flow[i].peer_ip == peer_ip &&
                     s_flow[i].dst_ip == dst && s_flow[i].dst_port == dport) f = &s_flow[i];
             const bool fresh = !f;
-            for (int i = 0; i < AP_TX_MAX_FLOWS && !f; i++) if (!s_flow[i].in_use) f = &s_flow[i];
+            // A new flow needs a free slot, room under the flow limit of the
+            // current mode, and room in the packet-rate budget.
+            uint32_t nuni = 0, pps = 0;
+            for (int i = 0; i < AP_TX_MAX_FLOWS; i++) {
+                if (!s_flow[i].in_use) continue;
+                pps += rate_hz() / s_flow[i].fpp;
+                if (!s_flow[i].mcast) nuni++;
+            }
+            const bool room = nuni < aoip_tx_max_unicast() && pps + rate_hz() / fpp <= AP_TX_PPS_BUDGET;
+            for (int i = 0; i < AP_TX_MAX_FLOWS && !f && room; i++) if (!s_flow[i].in_use) f = &s_flow[i];
             if (!f) code = DRR_ERR_TOO_MANY_FLOWS;
             else {
                 if (fresh || f->fpp != fpp || f->nslots != nch) {
                     f->live = false;                    // header is rebuilt by resolve_pending()
                     f->in_use = false;
+                    f->mcast = false; f->bundle = 0;
                     f->peer_ip = peer_ip; f->dst_ip = dst; f->dst_port = dport;
                     f->fpp = fpp; f->nslots = (uint8_t)nch;
                     f->cookie = ++s_cookie; f->packets = 0;
@@ -522,6 +541,131 @@ static uint32_t handle_request(const uint8_t *req, uint32_t len, uint32_t peer_i
 
     drr_put_header(out, dw_rd16(req), dw_rd16(req + 4), op, code, (uint16_t)n);
     return n;
+}
+
+// ---------------------------------------------------------------------------
+// Multicast flows (see aoip_tx.h). Protocol as in inferno (tx_multicasts.rs):
+// group 239.255.x.y port 4321, advertised by aoip_mdns.c.
+// ---------------------------------------------------------------------------
+#include "nvs.h"
+#include "aoip_mdns.h"
+#define MC_PORT     4321
+#define MC_NVS_NS   "txmc"
+#define MC_NVS_KEY  "b"
+typedef struct { uint16_t id; uint8_t nch, ch[AP_MAX_CH_PER_FLOW]; } mc_saved_t;
+
+static void mc_save(void)
+{
+    mc_saved_t sv[AP_TX_MAX_MCAST]; memset(sv, 0, sizeof sv);
+    int n = 0;
+    for (int i = 0; i < AP_TX_MAX_FLOWS && n < AP_TX_MAX_MCAST; i++) {
+        const tx_flow_t *f = &s_flow[i];
+        if (!f->in_use || !f->mcast) continue;
+        sv[n].id = f->bundle; sv[n].nch = f->nslots; memcpy(sv[n].ch, f->ch, sizeof sv[n].ch); n++;
+    }
+    nvs_handle_t h;
+    if (nvs_open(MC_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_blob(h, MC_NVS_KEY, sv, sizeof sv);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+// The group address: 239.255.x.y from our MAC and the flow id. Other devices
+// pick theirs at random and check mDNS for a clash first; we do not check
+// (a clash needs the same two bytes out of 65536).
+static uint32_t mc_group(uint16_t id)
+{
+    const uint8_t *m = eth_ts_mac();
+    return 0xEFFF0000u | (uint32_t)(uint8_t)(m[4] ^ m[3]) << 8 | (uint8_t)(m[5] + id * 37u);
+}
+
+static esp_err_t mc_add(uint16_t id, const uint8_t *ch, uint32_t nch)
+{
+    if (id == 0 || nch == 0 || nch > AP_MAX_CH_PER_FLOW) return ESP_ERR_INVALID_ARG;
+    tx_flow_t *f = NULL; uint32_t nmc = 0, pps = 0;
+    for (int i = 0; i < AP_TX_MAX_FLOWS; i++) {
+        if (!s_flow[i].in_use) continue;
+        pps += rate_hz() / s_flow[i].fpp;
+        if (s_flow[i].mcast) { nmc++; if (s_flow[i].bundle == id) return ESP_ERR_INVALID_STATE; }
+    }
+    if (nmc >= AP_TX_MAX_MCAST || pps + rate_hz() / mcast_fpp() > AP_TX_PPS_BUDGET) return ESP_ERR_NO_MEM;
+    for (int i = AP_TX_MAX_FLOWS - 1; i >= 0 && !f; i--) if (!s_flow[i].in_use) f = &s_flow[i];
+    if (!f) return ESP_ERR_NO_MEM;
+
+    f->live = false;
+    f->mcast = true; f->bundle = id;
+    f->peer_ip = 0; f->dst_ip = mc_group(id); f->dst_port = MC_PORT;
+    f->fpp = mcast_fpp(); f->nslots = (uint8_t)nch;
+    f->cookie = ++s_cookie; f->packets = 0; f->errors = 0;
+    uint8_t ids[2 * AP_MAX_CH_PER_FLOW];
+    for (uint32_t k = 0; k < nch; k++) { ids[2 * k] = 0; ids[2 * k + 1] = ch[k]; }
+    set_slots(f, ids, nch, 2 * nch);
+    const uint8_t mac[6] = { 0x01, 0x00, 0x5e, (uint8_t)((f->dst_ip >> 16) & 0x7f), (uint8_t)(f->dst_ip >> 8), (uint8_t)f->dst_ip };
+    build_header(f, mac);
+    f->started = false;
+    f->in_use = true;
+    f->live = true;
+    ESP_LOGI(TAG, "multicast flow %u: %u channels [%u %u %u %u %u %u %u %u] fpp %u -> %u.%u.%u.%u:%u", id, (unsigned)nch,
+             f->ch[0], f->ch[1], f->ch[2], f->ch[3], f->ch[4], f->ch[5], f->ch[6], f->ch[7], f->fpp,
+             (unsigned)(f->dst_ip >> 24), (unsigned)((f->dst_ip >> 16) & 255), (unsigned)((f->dst_ip >> 8) & 255), (unsigned)(f->dst_ip & 255), MC_PORT);
+    return ESP_OK;
+}
+
+esp_err_t aoip_tx_mcast_create(uint16_t id, const uint8_t *ch, uint32_t nch)
+{
+    const esp_err_t e = mc_add(id, ch, nch);
+    if (e == ESP_OK) { mc_save(); aoip_mdns_republish(); }
+    return e;
+}
+
+esp_err_t aoip_tx_mcast_delete(uint16_t id)
+{
+    for (int i = 0; i < AP_TX_MAX_FLOWS; i++) {
+        tx_flow_t *f = &s_flow[i];
+        if (!f->in_use || !f->mcast || f->bundle != id) continue;
+        f->live = false; f->in_use = false; f->mcast = false;
+        ESP_LOGI(TAG, "multicast flow %u deleted after %u packets", id, (unsigned)f->packets);
+        mc_save();
+        aoip_mdns_republish();
+        return ESP_OK;
+    }
+    return ESP_ERR_NOT_FOUND;
+}
+
+int aoip_tx_mcast_list(aoip_tx_mcast_t *out, int cap)
+{
+    int n = 0;
+    for (int i = 0; i < AP_TX_MAX_FLOWS && n < cap; i++) {
+        const tx_flow_t *f = &s_flow[i];
+        if (!f->in_use || !f->mcast) continue;
+        out[n].id = f->bundle; out[n].nch = f->nslots; memcpy(out[n].ch, f->ch, sizeof out[n].ch);
+        out[n].ip = f->dst_ip; out[n].port = f->dst_port; out[n].fpp = f->fpp;
+        n++;
+    }
+    return n;
+}
+
+uint16_t aoip_tx_mcast_of_channel(uint16_t ch1, uint16_t *slot1)
+{
+    for (int i = 0; i < AP_TX_MAX_FLOWS; i++) {
+        const tx_flow_t *f = &s_flow[i];
+        if (!f->in_use || !f->mcast) continue;
+        for (int k = 0; k < f->nslots; k++)
+            if (f->ch[k] == ch1) { if (slot1) *slot1 = (uint16_t)(k + 1); return f->bundle; }
+    }
+    return 0;
+}
+
+static void mc_load(void)
+{
+    mc_saved_t sv[AP_TX_MAX_MCAST]; size_t sz = sizeof sv;
+    nvs_handle_t h;
+    if (nvs_open(MC_NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
+    const esp_err_t e = nvs_get_blob(h, MC_NVS_KEY, sv, &sz);
+    nvs_close(h);
+    if (e != ESP_OK || sz != sizeof sv) return;
+    for (int i = 0; i < AP_TX_MAX_MCAST; i++)       // mDNS starts after this and advertises them
+        if (sv[i].id) mc_add(sv[i].id, sv[i].ch, sv[i].nch);
 }
 
 static int udp_bind(uint16_t port)
@@ -569,7 +713,7 @@ static void server_task(void *arg)
         const int64_t t = esp_timer_get_time();
         for (int i = 0; i < AP_TX_MAX_FLOWS; i++) {
             tx_flow_t *f = &s_flow[i];
-            if (f->in_use && t - f->last_seen_us > FLOW_TIMEOUT_US) {
+            if (f->in_use && !f->mcast && t - f->last_seen_us > FLOW_TIMEOUT_US) {
                 ESP_LOGW(TAG, "flow %d expired: nothing from the receiver for %d s (%u packets sent)",
                          i, (int)(FLOW_TIMEOUT_US / 1000000), (unsigned)f->packets);
                 f->live = false; f->in_use = false;
@@ -630,6 +774,7 @@ esp_err_t aoip_tx_start(void)
 // The flow server: once there is an address.
 esp_err_t aoip_tx_start_server(void)
 {
+    mc_load();                                  // saved multicast flows: needs our address, which we now have
     return xTaskCreatePinnedToCore(server_task, "tx_flows", 6144, NULL, AP_PRIO_CONTROL, NULL, AP_CORE_CONTROL) == pdPASS
            ? ESP_OK : ESP_ERR_NO_MEM;
 }

@@ -17,7 +17,19 @@
 #include "app_config.h"
 
 #define AP_NTX              AP_NCH      // transmit channels = USB playback channels
-#define AP_TX_MAX_FLOWS     8
+// Flow slots: up to 16 unicast flows plus the multicast flows.
+//
+// HOW MANY UNICAST FLOWS depends on the device latency setting (the one the
+// controller sets): below 1 ms we advertise 0.5 ms and small packets (167 us),
+// and 4 flows of those are what core 1 carries; at 1 ms and above we advertise
+// 1 ms and packets of up to 0.5 ms, and allow 16 flows -- one per loudspeaker.
+// Either way the total packet rate is bounded (AP_TX_PPS_BUDGET), because a
+// receiver, not we, picks the packet size.
+#define AP_TX_MAX_MCAST     4
+#define AP_TX_MAX_UNICAST   16
+#define AP_TX_MAX_FLOWS     (AP_TX_MAX_UNICAST + AP_TX_MAX_MCAST)
+#define AP_TX_PPS_BUDGET    34000       // 16 x 2000; or 4 x 6000 + one multicast flow (a receiver that moves
+                                        // to multicast gives up its unicast flows, which makes room for the next)
 #define AP_TX_SRC_PORT      14400       // source port of every flow; receivers send their keepalives here
 
 typedef struct {
@@ -64,5 +76,25 @@ void     aoip_tx_channel_name(uint16_t ch1, char *out, uint32_t cap);   // "01".
 
 // Peak per transmit channel (what the host plays) since the last call, 24-bit magnitude.
 void aoip_tx_take_peaks_hb(uint32_t out[AP_NTX]);
+
+// Unicast flows allowed right now: 4 below 1 ms device latency, 16 from 1 ms.
+uint32_t aoip_tx_max_unicast(void);
+
+// MULTICAST FLOWS ("bundles"). Created and deleted by the controller (ARC
+// 0x2201 / 0x2202), kept in NVS, advertised as _netaudio-bund records; a
+// receiver that subscribes to a channel which is in a bundle joins the group
+// instead of asking for a flow of its own, so any number of receivers cost
+// the same.
+typedef struct {
+    uint16_t id;                        // the controller's flow id, 1..
+    uint8_t  nch, ch[AP_MAX_CH_PER_FLOW];   // 1-based tx channel per slot, 0 = empty
+    uint32_t ip;                        // group address, host order
+    uint16_t port, fpp;
+} aoip_tx_mcast_t;
+esp_err_t aoip_tx_mcast_create(uint16_t id, const uint8_t *ch, uint32_t nch);
+esp_err_t aoip_tx_mcast_delete(uint16_t id);
+int       aoip_tx_mcast_list(aoip_tx_mcast_t *out, int cap);
+// Is tx channel ch1 in a bundle? Returns the bundle id (0 = no) and its slot, 1-based.
+uint16_t  aoip_tx_mcast_of_channel(uint16_t ch1, uint16_t *slot1);
 
 #endif // AOIP_TX_H

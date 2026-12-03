@@ -290,12 +290,94 @@ static uint32_t handle(const uint8_t *req, uint32_t len, uint8_t *buf, uint16_t 
         break;
     }
 
-    case 0x2200:                        // tx flows
     case 0x2204: {                      // tx flow detail -- MUST be OK+empty, an
                                         // error made DC loop at ~1 kHz (FPGA)
         page_t pg;
         page_begin(&m, &pg, 8, 0);
         page_end(&m, &pg);
+        break;
+    }
+
+    case 0x2200: {
+        // TX FLOWS. Only the multicast flows are listed (an empty list was
+        // what this sent before and the controller is content with it for
+        // unicast). Layout from inferno arc_server.rs (query_tx_flows); items
+        // are u16 offsets to a flow descriptor:
+        //   u16 flow id, u16 type (2 = multicast), u32 rate, u16 0, u16 bits,
+        //   u16 1, u16 channels, u16 -> socket, channels x u16 tx channel id,
+        //   u16 -> names
+        // socket = u16 0x8002, u16 port, u8[4] group address
+        // names  = u16 0xa00, u16 1, u16 -> receiver host (0), u16 -> receiver
+        //          flow (0), u16 0x10, u16 -> our flow name, u32 latency ns, u32 0
+        aoip_tx_mcast_t mc[AP_TX_MAX_MCAST];
+        const int nmc = aoip_tx_mcast_list(mc, AP_TX_MAX_MCAST);
+        page_t pg;
+        page_begin(&m, &pg, 2, AP_TX_MAX_MCAST);
+        for (int i = 0; i < nmc; i++) {
+            char nm[16];
+            snprintf(nm, sizeof(nm), "%u_mc", mc[i].id);
+            const uint16_t name = aoip_msg_str(&m, nm);
+            while (m.len & 3) aoip_msg_u8(&m, 0);
+            const uint16_t sock = (uint16_t)m.len;
+            aoip_msg_u16(&m, 0x8002);
+            aoip_msg_u16(&m, mc[i].port);
+            aoip_msg_u32(&m, mc[i].ip);
+            const uint16_t names = (uint16_t)m.len;
+            aoip_msg_u16(&m, 0xa00); aoip_msg_u16(&m, 1);
+            aoip_msg_u16(&m, 0); aoip_msg_u16(&m, 0);
+            aoip_msg_u16(&m, 0x10); aoip_msg_u16(&m, name);
+            aoip_msg_u32(&m, aoip_tx_latency_ns()); aoip_msg_u32(&m, 0);
+            const uint16_t desc = (uint16_t)m.len;
+            aoip_msg_u16(&m, mc[i].id); aoip_msg_u16(&m, 2);
+            aoip_msg_u32(&m, rate_hz());
+            aoip_msg_u16(&m, 0); aoip_msg_u16(&m, AP_BITS_PER_SAMPLE);
+            aoip_msg_u16(&m, 1); aoip_msg_u16(&m, mc[i].nch);
+            aoip_msg_u16(&m, sock);
+            for (int k = 0; k < mc[i].nch; k++) aoip_msg_u16(&m, mc[i].ch[k]);
+            aoip_msg_u16(&m, names);
+            uint8_t *slot = page_slot(&m, &pg);
+            slot[0] = (uint8_t)(desc >> 8); slot[1] = (uint8_t)desc;
+            pg.actual++;
+        }
+        page_end(&m, &pg);
+        break;
+    }
+
+    case 0x2201: {
+        // CREATE MULTICAST TX FLOW (inferno create_multicast_tx_flow). Content:
+        // [0] space, [1] count, then count x u16 absolute offsets, each to
+        //   u16 flow id, u16 type (2), 10 bytes, u16 channels, channels x u16 id, ...
+        // Answer: u16 count, u16 0, count x u16 flow id.
+        uint16_t made[AP_TX_MAX_MCAST]; uint32_t nmade = 0;
+        const uint32_t count = clen >= 2 ? content[1] : 0;
+        for (uint32_t i = 0; i < count && 2 + 2 * i + 2 <= clen && nmade < AP_TX_MAX_MCAST; i++) {
+            const uint32_t off = dw_rd16(content + 2 + 2 * i);
+            if (off < AOIP_HDR_LEN || off + 16 > len) continue;
+            const uint8_t *d = req + off;
+            const uint16_t id = dw_rd16(d), type = dw_rd16(d + 2), nch = dw_rd16(d + 14);
+            if (type != 2 || nch == 0 || nch > AP_MAX_CH_PER_FLOW || off + 16 + 2u * nch > len) {
+                ESP_LOGW(TAG, "0x2201: flow %u type %u with %u channels refused", id, type, nch);
+                continue;
+            }
+            uint8_t ch[AP_MAX_CH_PER_FLOW];
+            for (uint32_t k = 0; k < nch; k++) { const uint16_t c = dw_rd16(d + 16 + 2 * k); ch[k] = (uint8_t)(c <= AP_NTX ? c : 0); }
+            const esp_err_t e = aoip_tx_mcast_create(id, ch, nch);
+            if (e == ESP_OK) made[nmade++] = id;
+            else ESP_LOGW(TAG, "0x2201: multicast flow %u not created: %s", id, esp_err_to_name(e));
+        }
+        if (!nmade) { code = 0xFFFF; break; }
+        aoip_msg_u16(&m, (uint16_t)nmade); aoip_msg_u16(&m, 0);
+        for (uint32_t i = 0; i < nmade; i++) aoip_msg_u16(&m, made[i]);
+        break;
+    }
+
+    case 0x2202: {
+        // DELETE MULTICAST TX FLOW: u16 count, u16 0, count x u16 flow id.
+        bool any = false;
+        const uint32_t count = clen >= 2 ? dw_rd16(content) : 0;
+        for (uint32_t i = 0; i < count && 4 + 2 * i + 2 <= clen; i++)
+            if (aoip_tx_mcast_delete(dw_rd16(content + 4 + 2 * i)) == ESP_OK) any = true;
+        if (!any) code = 0xFFFF;
         break;
     }
 

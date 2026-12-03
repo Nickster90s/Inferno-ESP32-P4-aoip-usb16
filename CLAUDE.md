@@ -67,6 +67,8 @@ python3 tools/monitor.py --seconds 30      # console, 115200 baud
 | `txtest.py` | the PC acts as a receiver: requests flows on 4455, checks timestamps and a counter pattern bit-exactly. Tests USB→network without the Prodigy. A 5th flow overloads core 1 — do not run it on top of the Prodigy flows and trust the result |
 | `txlead.py T<us>` / any byte | UDP 7779: set the send lead / dump all counters |
 | `capcheck.py` | levels and zero runs of a raw 16-channel capture |
+| `mcast.py <ip> create/delete/list/listen` | multicast transmit flows, as the controller would make them; `listen` counts a group's packets |
+| `tx16.py <ip> <my ip> <rate> <flows> <fpp> <secs>` | the PC as N one-channel receivers: accepted flows, packet rate, timestamp steps |
 
 Two traps: `aplay` and `arecord` as separate processes have **no defined
 alignment** — the "loop delay" they show is not latency. And when summing a
@@ -157,7 +159,9 @@ not moving.
 | Sender / clock-publish period | 250 us (GPTimer, interrupt level 3, core 0) | `aoip_tx.c`, `PUMP_HZ` |
 | Priorities | aoip_tx 24 (core 1) > emac_rx 23 > aoip_ka 22 > aoip_rx 21 > ptp 20 > net_in 19 (core 0) | `app_config.h` |
 | TX_DELAY | 60 frames = 0.625 ms (lead + one packet + 0.25 ms) | `tx_delay_frames()` |
-| Latency we advertise on our TX channels | 0.5 ms (a receiver plays at max(own, this)) | `aoip_tx_latency_ns()` |
+| Latency we advertise on our TX channels | 0.5 ms, or 1 ms when the device latency is set to 1 ms or more (a receiver plays at max(own, this)) | `aoip_tx_latency_ns()` |
+| Unicast TX flows / largest packet offered | 4 flows, 167 us below 1 ms device latency; 16 flows, 0.5 ms packets from 1 ms; always at most 34 000 packets/s in total | `aoip_tx_max_unicast()`, `aoip_tx_fpp_max()`, `AP_TX_PPS_BUDGET` |
+| Multicast TX flows | up to 4, 8 channels each, 167 us packets, group 239.255.x.y:4321 | `aoip_tx_mcast_*`, `tools/mcast.py` |
 | Send lead | 24 frames = 0.25 ms, max 0.3 ms | `s_lead_frames` |
 | Receive latency default | 0.5 ms (also the minimum; NVS overrides) | `AP_LATENCY_US_DEFAULT`, `rate.c` |
 | Receive ring / TX ring | 2048 / 1024 frames | `AP_RING_FRAMES`, `TXR_FRAMES` |
@@ -349,6 +353,37 @@ with one clock.
 - 16 ch × 24 bit × 96 kHz = 576 bytes per microframe, max packet 624.
   One USB rate per boot = the network rate.
 
+### Transmit flows: unicast modes and multicast (2026-12-03)
+- **A receiver picks the packet size, we only offer a maximum** (`fpp=<max>,2`
+  in the channel records). The Prodigy takes the maximum: fpp 16 in the
+  0.5 ms mode, fpp 48 as soon as the device latency is 1 ms. Packets per
+  second, not channels, are what core 1 pays for, hence the two modes and
+  the packet-rate budget; a request over either limit is refused with
+  "too many flows" (0x0315), which is what the protocol has for it.
+- 1 ms mode measured with `tools/tx16.py` (the PC as 12 one-channel
+  receivers, fpp 48) on top of 3 Prodigy flows: 34 700 packets/s, 0 irregular
+  timestamp steps, aoip_tx 59 % with USB idle, wake gap <= 289 us. Not yet
+  measured: 16 real receivers, and that load with USB streaming.
+- **Multicast flows** are created by the controller (ARC 0x2201, deleted with
+  0x2202, listed in 0x2200 -- layouts from inferno `arc_server.rs`), kept in
+  NVS (`txmc`), advertised as `_netaudio-bund` records `<id>@<device>` with
+  `a.0`/`p.0`, and each channel in one carries `b.<id>=<slot>` in its
+  `_netaudio-chan` TXT. `tools/mcast.py` does what the controller does.
+  Verified: 6000 packets/s per flow at the PC, record contents, and a
+  bit-exact 90 s loop with the Prodigy receiving from the groups.
+- The Prodigy does not move everything: after our reboot it took 12 channels
+  from the groups and kept one unicast flow (channels 9-12) that it had asked
+  for in the first second. Its choice; audio is right either way. Not known
+  whether Dante Controller shows or accepts these flows -- never tried.
+- **Update mDNS records in place** (`mdns_service_txt_set_for_host`), never
+  remove-all-and-publish: after such a burst a Prodigy and avahi both kept
+  the old TXT of some channels although the board answered a direct query
+  correctly.
+- The group address is derived from our MAC and the flow id; real devices
+  pick at random and check mDNS for a clash. We do not check.
+- Multicast reaches every port of a switch without IGMP snooping, 4.6 Mbit/s
+  per flow at 96 kHz.
+
 ### Protocol
 - `mdns_query` for a channel must run its full 3 s with max_results 4. With 1
   it returns before the address is in; at 700 ms before the TXT is (rate reads
@@ -385,8 +420,9 @@ with one clock.
 4. Soaks of hours; other hosts (macOS, Windows — shared mode stops at 8
    channels); 48 kHz re-test; the v3 chip build.
 5. Needs the user: Dante Controller's view of the 16 TX channels (ARC
-   0x2000/0x2010 were ported from the FPGA and never checked against it) and
-   of the transmit meters added to heartbeat 0x8002 on 2026-12-02.
+   0x2000/0x2010 were ported from the FPGA and never checked against it), of
+   the transmit meters in heartbeat 0x8002, and whether its "Create multicast
+   flow" dialog works against this device (so far only `tools/mcast.py`).
 6. Small: the `p4v3` defaults untested here; `media_clock.c` still carries the
    DAC8's `dma_depth` plumbing (always 0).
 

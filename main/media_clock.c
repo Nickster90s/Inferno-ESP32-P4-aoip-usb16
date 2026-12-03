@@ -82,7 +82,9 @@ void mclk_set_latency_us(uint32_t us)
 {
     if (us > AP_LATENCY_US_MAX) us = AP_LATENCY_US_MAX;
     if (us != s_cfg_us) {
+        const bool mode_change = (us >= 1000) != (s_cfg_us >= 1000);    // transmit side: aoip_tx.h
         s_cfg_us = us;
+        if (mode_change) { extern esp_err_t aoip_mdns_republish(void); aoip_mdns_republish(); }
         nvs_handle_t h;
         if (nvs_open(LAT_NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
             nvs_set_u32(h, LAT_NVS_KEY, us);

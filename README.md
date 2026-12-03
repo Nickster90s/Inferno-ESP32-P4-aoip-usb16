@@ -26,6 +26,15 @@ Linux host, 96 kHz, all 16 channels both ways (24 000 packets/s each way).
 | The receiver's packets at us | 0 missed, 0 late (receive latency 0.5 ms) |
 | CPU | core 0 (receive) 27 %, core 1 (USB + transmit) 44 % |
 
+Transmit flows:
+
+- **Unicast**, one flow per receiver request. With the device latency below
+  1 ms: up to 4 flows of small packets (what a 16-channel card asks for). At
+  1 ms or more: up to 16 flows with packets of up to 0.5 ms, e.g. one per
+  loudspeaker. The total is capped at 34 000 packets per second.
+- **Multicast**, up to 4 flows of 8 channels that any number of receivers can
+  join (`tools/mcast.py`, or the controller's "create multicast flow").
+
 Device-added latency:
 
 | direction | delay |

@@ -220,6 +220,7 @@ static inline uint32_t ptp1_put_header(uint8_t *p, const uint8_t uuid[6], uint16
 #define MDNS_SVC_ARC    "_netaudio-arc"
 #define MDNS_SVC_CMC    "_netaudio-cmc"
 #define MDNS_SVC_CHAN   "_netaudio-chan"
+#define MDNS_SVC_BUND   "_netaudio-bund"   // a multicast flow ("bundle")
 #define MDNS_SVC_BUND   "_netaudio-bund"
 #define MDNS_PROTO      "_udp"
 

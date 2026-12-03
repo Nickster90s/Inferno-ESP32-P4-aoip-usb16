@@ -14,5 +14,8 @@
 esp_err_t aoip_mdns_start(void);
 const char *aoip_mdns_hostname(void);
 esp_err_t aoip_mdns_set_name(const char *name);
+// Withdraw and re-advertise everything: after a multicast flow was created or
+// deleted, or the latency mode changed (the channel records carry both).
+esp_err_t aoip_mdns_republish(void);
 
 #endif // AOIP_MDNS_H
