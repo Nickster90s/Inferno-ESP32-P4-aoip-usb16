@@ -405,6 +405,15 @@ with one clock.
   from the groups and kept one unicast flow (channels 9-12) that it had asked
   for in the first second. Its choice; audio is right either way. Not known
   whether Dante Controller shows or accepts these flows -- never tried.
+- **mDNS host name fixed per board, the same under AoIP and AVB** (1.1.0, 2026-12-05):
+  `n-series-usb16-xxxxxx.local` / `n-series-dac8-xxxxxx.local` (the MAC's last
+  three bytes); it does not follow a rename. In the AoIP firmwares the device
+  name is the services' instance name (what Dante Controller shows) -- a
+  Prodigy's host is `DANTE-IO-xxxxxx.local` too -- and `_http` is advertised.
+  `aoip_mdns_hostname()` still returns the DEVICE name (ARC, flow requests);
+  `aoip_mdns_host()` the mDNS host. Tested with ARC 0x1002 (dantectl's
+  proto.py) and avahi's `_netaudio-arc` under the new host; Dante Controller
+  itself not yet.
 - **Update mDNS records in place** (`mdns_service_txt_set_for_host`), never
   remove-all-and-publish: after such a burst a Prodigy and avahi both kept
   the old TXT of some channels although the board answered a direct query
