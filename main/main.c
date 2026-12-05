@@ -28,6 +28,7 @@
 #include "aoip_tx.h"
 #include "aoip_arc.h"
 #include "aoip_mdns.h"
+#include "usbnic.h"
 #include "aoip_info.h"
 #include "subscriber.h"
 #include "telem.h"
@@ -220,6 +221,13 @@ void app_main(void)
 
     // 1. Ethernet
     ESP_ERROR_CHECK(eth_ts_init());
+    // One GROUP entry of the EMAC's 8 address filters, before anything
+    // joins: all link-local IP multicast (224.0.0.x: all-hosts, mDNS, device
+    // info .231, heartbeat .233 -- lwIP's joins took an entry each, duplicates
+    // included). Frees entries for the USB network adapter's computer
+    // (usbnic.c) and for multicast flows.
+    static const uint8_t IP_LL_MCAST[6] = { 0x01, 0x00, 0x5e, 0x00, 0x00, 0x00 };
+    eth_ts_mac_group_add(IP_LL_MCAST, 0x20);
     ESP_ERROR_CHECK(eth_ts_start());
 
     // Hardware multicast filter. The FPGA needed a gateware equivalent of this
@@ -228,16 +236,15 @@ void app_main(void)
     // dropping IGMP queries breaks nothing immediately and then the switch
     // quietly stops forwarding our groups.
     //
-    // The EMAC has 8 filter slots and every add takes one, duplicate or not;
-    // a 9th fails (logged, harmless for a group nobody reads). Here only what
-    // is needed BEFORE there is an address: 224.0.0.1 and 224.0.0.251. mDNS
-    // must stay: until the PTP join (which needs an address) it is the only
-    // traffic a snooping switch sends us, and without it the RX watchdog took
-    // the silence for a dead RX and restarted the EMAC over and over -- the
-    // board never got an address (bench, 2026-10-10). The PTP group is added
-    // by ptpv1_start(); lwIP's joins add the rest: 224.0.0.1 (its own), PTP,
-    // mDNS, and aoip_info's 224.0.0.231, .233 and 239.255.255.255 -- the
-    // last one is the 9th and gets no slot, which it does not need.
+    // The EMAC has 8 filter slots. Until 1.0.4 every add took one, duplicate
+    // or not, and a 9th failed; since 1.1.0 the 224.0.0.x group entry above
+    // covers 224.0.0.1, mDNS, .231 and .233 (and lwIP's duplicate joins), so
+    // only PTP (224.0.1.129), 239.255.255.255, the USB adapter's computer and
+    // multicast flows take entries. The two calls here are what is needed
+    // BEFORE there is an address -- now covered by the group, kept for the
+    // record: mDNS must reach us before the PTP join (which needs an address);
+    // without it a snooping switch sent nothing and the RX watchdog restarted
+    // the EMAC over and over (bench, 2026-10-10).
     eth_ts_mcast_allow(0xE0000001);   // 224.0.0.1   all-hosts / IGMP
     eth_ts_mcast_allow(0xE00000FB);   // 224.0.0.251 mDNS
 
@@ -247,6 +254,7 @@ void app_main(void)
     // used to sit in front of PTP -- a fifth of the time to Sync green.
 
     // 2. Audio clock and DAC
+    usbnic_init();                    // picks the USB descriptor: with or without the network adapter
     ESP_ERROR_CHECK(audio_out_init());
 
     // 3. Media clock -- reads back the APLL the I2S driver just programmed
@@ -293,6 +301,7 @@ void app_main(void)
     ESP_ERROR_CHECK(aoip_arc_start());
     ESP_ERROR_CHECK(subscriber_start());
     ESP_ERROR_CHECK(console_start());
+    if (usbnic_start() != ESP_OK) ESP_LOGW(TAG, "USB network adapter did not start");
     if (web_start() != ESP_OK) ESP_LOGW(TAG, "web page did not start");
     if (sync_led_start() != ESP_OK) ESP_LOGW(TAG, "sync LED did not start");
     xTaskCreate(igmp_keeper_task, "igmp_keep", 3072, NULL, 2, NULL);

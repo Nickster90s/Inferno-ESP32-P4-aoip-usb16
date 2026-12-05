@@ -108,6 +108,12 @@ esp_err_t eth_ts_send_udp_mcast(uint32_t dst_ip, uint16_t dst_port, uint16_t src
 // because dropping IGMP queries does not break anything immediately. The
 // memberships just age out and the switch quietly stops forwarding our groups.
 esp_err_t eth_ts_mcast_allow(uint32_t group_ip);
+esp_err_t eth_ts_mac_group_add(const uint8_t mac[6], uint8_t mask);   // mask bit n: byte n not compared
+esp_err_t eth_ts_mac_filter_add(const uint8_t mac[6]);
+// USB network adapter (usbnic.c): a tap on ARP/IPv4 received (true = consumed,
+// not for lwIP), and frames into lwIP as if received.
+void      eth_ts_register_ip_tap(bool (*tap)(const uint8_t *f, uint32_t len));
+bool      eth_ts_stack_inject(const uint8_t *f, uint32_t len);
 
 // Non-audio frames go to lwIP through a low-priority task (see eth_ts.c).
 uint32_t eth_ts_net_in_dropped(void);

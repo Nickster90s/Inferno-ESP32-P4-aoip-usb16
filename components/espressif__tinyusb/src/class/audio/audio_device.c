@@ -1540,6 +1540,8 @@ bool audiod_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint3
   return false;
 }
 
+volatile uint32_t g_ns_out_ok, g_ns_out_zero, g_ns_out_fail;   // N-Series USB16 PATCH (diagnostics)
+
 bool audiod_xfer_isr(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
   (void) result;
   (void) xferred_bytes;
@@ -1570,6 +1572,9 @@ bool audiod_xfer_isr(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint
 #if CFG_TUD_AUDIO_ENABLE_EP_OUT
     // New audio packet received
     if (audio->ep_out == ep_addr) {
+      // N-Series USB16 PATCH (diagnostics): what the OUT completions were.
+      { extern volatile uint32_t g_ns_out_ok, g_ns_out_zero, g_ns_out_fail;
+        if (result != XFER_RESULT_SUCCESS) g_ns_out_fail++; else if (xferred_bytes == 0) g_ns_out_zero++; else g_ns_out_ok++; }
       audiod_rx_xfer_isr(rhport, audio, (uint16_t) xferred_bytes);
       return true;
     }

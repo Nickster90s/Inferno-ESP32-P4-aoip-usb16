@@ -37,6 +37,10 @@ td:first-child{color:var(--mut);width:28px}
 <div class="vol"><button id="mute">Mute</button></div>
 <div class="sub" style="margin-top:6px">Silences what the computer records from the network (all 16 channels). Level belongs to the computer; mute is not kept after a restart.</div></section>
 
+<section><h2>USB network adapter</h2>
+<div class="vol"><button id="nic">…</button> <span class="sub" id="nicst"></span></div>
+<div class="sub" style="margin-top:6px">Gives the computer a network adapter over the USB cable, for Dante Controller and for the web pages of this device and the others. It carries ARP and IPv4 (unicast, broadcast, 224.0.0.x) only — no audio flows, no PTP — at most 10 Mbit/s. Switching restarts the device; the computer then sees a new USB device.</div></section>
+
 <section><h2>Status</h2><div class="grid" id="stat"></div></section>
 
 <section><h2>Firmware</h2>
@@ -80,6 +84,11 @@ function render(s) {
   const sync = s.ptp_locked ? (Math.abs(s.ptp_offset_ns) < 10000 ? 'ok' : 'warn') : 'bad';
   $('sync').innerHTML = `<span class="dot ${sync}"></span>${s.ptp_locked ? 'Clock locked' : 'No clock'}`;
   $('mute').classList.toggle('on', !!s.mute); $('mute').textContent = s.mute ? 'Muted' : 'Mute';
+  const n = s.usbnic || {};
+  $('nic').classList.toggle('on', !!n.on); $('nic').textContent = n.on ? 'On' : 'Off';
+  $('nicst').textContent = (n.next !== n.on ? `${n.next ? 'on' : 'off'} after a restart · ` : '')
+    + (!n.on ? '' : (n.up ? 'in use' : 'not open on the computer')
+    + ` · to computer ${n.to_host} · from computer ${n.from_host} · refused ${n.refused} · dropped ${n.dropped}`);
   $('stat').innerHTML = cell('Sample rate', s.rate / 1000 + ' kHz') + cell('Latency', s.latency_us / 1000 + ' ms')
     + cell('Clock offset', s.ptp_locked ? (s.ptp_offset_ns / 1000).toFixed(1) + ' µs' : '–')
     + cell('Audio flows', s.flows) + cell('Late packets', s.late) + cell('Clock losses', s.ptp_lock_losses)
@@ -100,6 +109,12 @@ async function setVol(q) {
   const r = await fetch('/api/volume?' + q, {method: 'POST'}); if (r.ok) render(await r.json());
 }
 $('mute').addEventListener('click', () => setVol('mute=' + (st && st.mute ? 0 : 1)));
+$('nic').addEventListener('click', async () => {
+  const on = !(st && st.usbnic && st.usbnic.on);
+  if (!confirm(`Switch the USB network adapter ${on ? 'on' : 'off'}? The device restarts (about 20 s); audio stops meanwhile.`)) return;
+  const r = await fetch('/api/usbnic?on=' + (on ? 1 : 0), {method: 'POST'});
+  $('nicst').textContent = r.ok ? 'restarting…' : await r.text();
+});
 
 // The update server is reached from THIS computer: the device itself has no
 // route off the audio network. The request doubles as the device's check-in.

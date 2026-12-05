@@ -1122,6 +1122,9 @@ static void handle_epin_slave(uint8_t rhport, uint8_t epnum, dwc2_diepint_t diep
 #endif
 
 #if CFG_TUD_DWC2_DMA_ENABLE
+static uint16_t _iso_drop_run;              // N-Series AVB16 PATCH
+volatile uint32_t g_ns_rx_flushes;           // N-Series AVB16 PATCH: RX FIFO flushes after a drop run
+
 static void handle_epout_dma(uint8_t rhport, uint8_t epnum, dwc2_doepint_t doepint_bm) {
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
 
@@ -1171,10 +1174,23 @@ static void handle_epout_dma(uint8_t rhport, uint8_t epnum, dwc2_doepint_t doepi
       if (doepint_bm.iso_packet_drop) {
         const dwc2_depctl_t depctl = {.value = epout->doepctl};
         if (depctl.type == DEPCTL_EPTYPE_ISOCHRONOUS) {
+          // N-Series AVB16 PATCH: a stalled interrupt (a flash erase disables
+          // it for 10-50 ms) leaves the RX FIFO without room for one
+          // isochronous packet (GINTSTS.ISOODRP), and it never drains again:
+          // every playback packet after it was dropped, and control
+          // transfers timed out a minute later (measured 2026-12-05). A run
+          // of drops with ISOODRP set: flush the RX FIFO.
+          if (++_iso_drop_run >= 16 && (dwc2->gintsts & GINTSTS_ISOODRP)) {
+            dfifo_flush_rx(dwc2);
+            dwc2->gintsts = GINTSTS_ISOODRP;
+            _iso_drop_run = 0;
+            g_ns_rx_flushes++;
+          }
           dcd_event_xfer_complete(rhport, epnum, 0, XFER_RESULT_FAILED, true);
           return;
         }
       }
+      _iso_drop_run = 0;
 #endif
 
       // determine actual received bytes in this packet
@@ -1422,6 +1438,24 @@ void dcd_enter_test_mode(uint8_t rhport, tusb_feature_test_mode_t test_selector)
   dwc2->dctl = (dwc2->dctl & ~DCTL_TCTL_Msk) | (((uint8_t) test_selector) << DCTL_TCTL_Pos);
 }
 #endif
+
+#include <stdio.h>
+// N-Series AVB16 PATCH (diagnostics): the controller state the audio
+// endpoints depend on, for the console.
+void dcd_dwc2_dump(uint8_t rhport)
+{
+  dwc2_regs_t *dwc2 = DWC2_REG(rhport);
+  printf("  dwc2 rx fifo flushes %lu  grxfsiz %lu\n", (unsigned long)g_ns_rx_flushes, (unsigned long)dwc2->grxfsiz);
+  printf("  dwc2 gintsts %08lx gintmsk %08lx dsts %08lx (frame %lu) dcfg %08lx dctl %08lx\n",
+         (unsigned long)dwc2->gintsts, (unsigned long)dwc2->gintmsk, (unsigned long)dwc2->dsts,
+         (unsigned long)((dwc2->dsts >> 8) & 0x3fff), (unsigned long)dwc2->dcfg, (unsigned long)dwc2->dctl);
+  for (int n = 0; n < 3; n++) {
+    printf("  ep%d out ctl %08lx int %08lx tsiz %08lx | in ctl %08lx int %08lx tsiz %08lx txfsts %08lx\n", n,
+           (unsigned long)dwc2->epout[n].doepctl, (unsigned long)dwc2->epout[n].doepint, (unsigned long)dwc2->epout[n].doeptsiz,
+           (unsigned long)dwc2->epin[n].diepctl, (unsigned long)dwc2->epin[n].diepint, (unsigned long)dwc2->epin[n].dieptsiz,
+           (unsigned long)dwc2->epin[n].dtxfsts);
+  }
+}
 
 #endif
 

@@ -22,6 +22,10 @@
 #define CFG_TUD_MIDI                0
 #define CFG_TUD_VENDOR              0
 #define CFG_TUD_AUDIO               1
+/* USB network adapter (CDC-NCM, usbnic.c): only in the configuration that
+ * has it (usb_descriptors.c); the driver is always built. NTB sizes and
+ * counts are TinyUSB's defaults (one 3200-byte block each way). */
+#define CFG_TUD_NCM                 1
 
 #define CFG_TUD_AUDIO_ENABLE_EP_IN          1
 #define CFG_TUD_AUDIO_ENABLE_EP_OUT         1

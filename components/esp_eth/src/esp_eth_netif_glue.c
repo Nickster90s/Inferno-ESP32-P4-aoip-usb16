@@ -60,6 +60,16 @@ static esp_err_t eth_set_mac_filter(void *h, const uint8_t *eth_mac, size_t mac_
     return ESP_OK;
 }
 
+/* N-Series USB16 PATCH: a tap on what lwIP sends, for the USB network
+ * adapter (main/usbnic.c): this device's answers to the computer go over USB. */
+static void (*s_tx_tap)(const uint8_t *frame, size_t len);
+void esp_eth_netif_set_tx_tap(void (*tap)(const uint8_t *frame, size_t len)) { s_tx_tap = tap; }
+static esp_err_t glue_transmit(void *h, void *buffer, size_t len)
+{
+    if (s_tx_tap) s_tx_tap((const uint8_t *)buffer, len);
+    return esp_eth_transmit(h, buffer, len);
+}
+
 static esp_err_t esp_eth_post_attach(esp_netif_t *esp_netif, void *args)
 {
     uint8_t eth_mac[ETH_ADDR_LEN];
@@ -71,7 +81,7 @@ static esp_err_t esp_eth_post_attach(esp_netif_t *esp_netif, void *args)
     // set driver related config to esp-netif
     esp_netif_driver_ifconfig_t driver_ifconfig = {
         .handle =  netif_glue->eth_driver,
-        .transmit = esp_eth_transmit,
+        .transmit = glue_transmit,          // N-Series USB16 PATCH (was esp_eth_transmit)
         .driver_free_rx_buffer = eth_l2_free,
         .driver_set_mac_filter = eth_set_mac_filter
     };

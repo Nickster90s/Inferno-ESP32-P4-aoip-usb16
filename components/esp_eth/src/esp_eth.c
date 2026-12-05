@@ -421,6 +421,12 @@ esp_err_t esp_eth_transmit_begin(esp_eth_handle_t hdl)
     return ESP_OK;
 }
 
+/* N-Series USB16 PATCH: the task holding the transmit mutex, or NULL (diagnostics). */
+TaskHandle_t esp_eth_transmit_holder(esp_eth_handle_t hdl)
+{
+    return xSemaphoreGetMutexHolder(((esp_eth_driver_t *)hdl)->transmit_mutex);
+}
+
 esp_err_t esp_eth_transmit_locked(esp_eth_handle_t hdl, void *buf, size_t length)
 {
     esp_eth_mac_t *mac = ((esp_eth_driver_t *)hdl)->mac;

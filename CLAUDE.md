@@ -306,7 +306,37 @@ with one clock.
   packet per flow, capped per wake.
 - A Prodigy drops a flow after ~1 s without keepalive.
 
+### USB network adapter (1.1.0, 2026-12-05, from the AVB16)
+- `main/usbnic.c`: CDC-NCM next to UAC2 (interfaces 3+4, EPs 0x83 notif /
+  0x03 / 0x84, PID 0x4017). Passes ARP + IPv4 unicast / broadcast / 224.0.0.x
+  both ways, refuses the rest (`refused` + `last_refused` in /api/status).
+  Hairpin into lwIP (`eth_ts_stack_inject`); lwIP's frames for the computer
+  from a tap on its transmit (`esp_eth_netif_glue.c` patch); wire frames from
+  a tap in `stack_input_inner` after audio and PTP. 10 Mbit/s token bucket,
+  two 6 KiB ring buffers, NCM touched only in the USB task.
+- **Create the rings in `usbnic_init()`**, before USB starts: the computer
+  sends as soon as it enumerates, and here `usbnic_start()` runs only after
+  the IP address -- the first 1.1.0 boot asserted in xRingbufferSend and the
+  trial rolled back to AVB16 (the rollback worked as meant).
+- EMAC filters: one GROUP entry for 224.0.0.x (`eth_ts_mac_group_add`, mask
+  0x20; esp_eth patch skips covered addresses). Before, lwIP's joins took one
+  entry each (duplicates included) and 239.255.255.255 got none.
+- Tested 2026-12-05 over the adapter (`avb16-usb` on the bench PC, systemd
+  .link by MAC): mDNS shows `_netaudio-arc` of both Prodigys, the
+  Switchover and this device; ARC 0x1002 answered by all three (this one via
+  the hairpin); a 764 KB web update went over it (AVB16 -> AoIP).
+
 ### USB (TinyUSB, DWC2)
+- **A flash erase while the host streams killed USB playback** (until
+  2026-12-05): the erase (~13 ms for 4 KiB) keeps the USB interrupt off; the
+  RX FIFO is then left without room for one isochronous packet
+  (GINTSTS.ISOODRP), every later OUT packet is dropped (PTI reports it as a
+  failed transfer) and control transfers time out a minute later -- the host
+  loses the device. It struck when a new firmware confirmed itself (rollback
+  otadata write) during playback. Fix in `dcd_dwc2.c` (`N-Series AVB16
+  PATCH`): 16 drops in a row with ISOODRP set -> flush the RX FIFO; ~2 ms of
+  audio lost. Short flash writes (NVS) never broke it. Waiting for "USB idle"
+  is no answer: PipeWire's loopback keeps the device open for good.
 - **Buffer DMA + PTI** (`CFG_TUD_DWC2_DMA_ENABLE`, `CFG_TUD_DWC2_PTI_ENABLE`,
   `CFG_TUSB_MEM_ALIGN` 64). In slave mode the ISR moved every word by hand and
   a late re-arm lost packets in pairs (23-frame slips).

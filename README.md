@@ -91,12 +91,26 @@ back up; allow about 90 s before judging audio.
   Received audio is decoded in the EMAC receive task before lwIP sees it.
 - **Control plane** (discovery, routing, latency, sample rate, web page,
   signed firmware update) is the DAC8's.
+- **Web page**: `http://n-series-usb16-XXXXXX.local/` (XXXXXX = the last
+  three bytes of the MAC) -- the same name under the AVB16 firmware, and it
+  does not change with a rename; the device name stays the name Dante
+  Controller shows (since 1.1.0).
 - **Web page firmware choice** (since 1.0.3): AoIP (products `usb16` /
   `usb16v3`) or AVB / Milan (`avbusb16` / `avbusb16v3`, the AVB16 firmware in
   `../esp32p4-avb-usb16`, which has the same page). Both accept each other's
   signed image, so the board switches without USB. A new image is confirmed
   after 60 s and one visit of its page. Releases: `tools/release.sh "notes"`
   writes `dist/usb16*/`.
+- **USB network adapter** (since 1.1.0, on by default; switch on the web
+  page, which restarts the device): next to the sound card the computer gets a
+  network adapter (CDC-NCM, the operating system's own driver), so Dante
+  Controller and the web pages (with their firmware update) work through the
+  USB cable alone. It carries only ARP and IPv4 that is unicast, broadcast or
+  224.0.0.x (mDNS, device info, heartbeat) -- no audio flows, no PTP, no other
+  multicast, no IPv6 -- at most 10 Mbit/s each way; this device's own control
+  plane and page included. The computer's address on it is this device's MAC
+  with the locally administered bit set; USB product id 0x4017 with it, 0x4016
+  without. The AVB16 firmware has the same adapter for Hive (AVDECC + IPv4).
 
 One sample rate per boot: the network's. It is chosen in the controller, stored
 in flash, and the USB device re-enumerates at the new rate after the restart.

@@ -12,6 +12,14 @@
 
 static const char *TAG = "aoip_mdns";
 static char s_name[32] = AP_DEFAULT_NAME;
+// The mDNS HOST name is fixed per board and the same in the AoIP and the AVB
+// firmware (n-series-usb16-xxxxxx.local, the MAC's last three bytes), so a
+// page address survives a rename and a switch between them (2026-12-05).
+// The device name is the services' instance name, which is what Dante
+// Controller shows -- Dante devices' host names need not match it (a
+// Prodigy's is DANTE-IO-xxxxxx.local).
+static char s_host[32];
+const char *aoip_mdns_host(void) { return s_host; }
 static char s_hexid[24];
 static bool s_started;
 
@@ -147,6 +155,7 @@ static esp_err_t publish(void)
     for (int ch = 1; ch <= AP_NTX; ch++) chan_record(ch, false);
     memset(s_bund, 0, sizeof(s_bund));
     bund_records();
+    mdns_service_add(s_name, "_http", "_tcp", 80, NULL, 0);   // the web page
     ESP_LOGI(TAG, "advertised %s: arc:%d cmc:%d", s_name,
              AOIP_PORT_ARC, AOIP_PORT_CMC);
     return ESP_OK;
@@ -156,7 +165,9 @@ esp_err_t aoip_mdns_start(void)
 {
     ESP_ERROR_CHECK(mdns_init());
     build_hexid();
-    ESP_ERROR_CHECK(mdns_hostname_set(s_name));
+    const uint8_t *m = eth_ts_mac();
+    snprintf(s_host, sizeof(s_host), "n-series-usb16-%02x%02x%02x", m[3], m[4], m[5]);
+    ESP_ERROR_CHECK(mdns_hostname_set(s_host));
     ESP_ERROR_CHECK(mdns_instance_name_set(s_name));
     s_started = true;
     return publish();
@@ -180,7 +191,6 @@ esp_err_t aoip_mdns_set_name(const char *name)
     strncpy(s_name, name, sizeof(s_name) - 1);
     s_name[sizeof(s_name) - 1] = 0;
     mdns_service_remove_all();
-    mdns_hostname_set(s_name);
     mdns_instance_name_set(s_name);
     return publish();
 }

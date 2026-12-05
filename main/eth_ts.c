@@ -16,6 +16,7 @@
 #include "soc/soc_caps.h"
 #if SOC_EMAC_IEEE1588V2_SUPPORTED
 #include "soc/emac_ptp_struct.h"
+#include "hal/emac_ll.h"
 #endif
 #include "lwip/ip4_addr.h"
 #include "lwip/sockets.h"
@@ -208,6 +209,8 @@ static bool audio_peek(const uint8_t *frame, uint32_t len)
 typedef struct { uint8_t *buf; uint32_t len; } net_in_t;
 static QueueHandle_t s_net_in_q;
 static uint32_t s_net_in_dropped, s_net_in_max_us;
+static bool (*s_ip_tap)(const uint8_t *f, uint32_t len);
+void eth_ts_register_ip_tap(bool (*tap)(const uint8_t *f, uint32_t len)) { s_ip_tap = tap; }
 static esp_err_t stack_input_inner(uint8_t *buffer, uint32_t length, void *priv, void *info);
 
 static esp_err_t stack_input_info(esp_eth_handle_t eth, uint8_t *buffer,
@@ -261,9 +264,23 @@ static esp_err_t stack_input_inner(uint8_t *buffer, uint32_t length, void *priv,
     // The frame goes to a low-priority task instead; a queue only takes a
     // spinlock.
     (void)priv;
+    // The USB network adapter's computer: its copy of ARP / IPv4 it should
+    // see; true = addressed to it alone, not to lwIP.
+    if (s_ip_tap && length >= 14 && s_ip_tap(buffer, length)) { free(buffer); return ESP_OK; }
     const net_in_t m = { buffer, length };
     if (xQueueSend(s_net_in_q, &m, 0) != pdTRUE) { free(buffer); s_net_in_dropped++; }
     return ESP_OK;
+}
+
+// A frame for lwIP from elsewhere than the wire (the USB network adapter).
+bool eth_ts_stack_inject(const uint8_t *f, uint32_t len)
+{
+    uint8_t *b = malloc(len);
+    if (!b) return false;
+    memcpy(b, f, len);
+    const net_in_t m = { b, len };
+    if (xQueueSend(s_net_in_q, &m, 0) != pdTRUE) { free(b); s_net_in_dropped++; return false; }
+    return true;
 }
 
 static void net_in_task(void *arg)
@@ -835,6 +852,33 @@ esp_err_t eth_ts_send_udp_mcast(uint32_t dst_ip, uint16_t dst_port, uint16_t src
 }
 
 // ---------------------------------------------------------------------------
+// The EMAC's 8 destination filters (no hash filter). A GROUP entry has the
+// bytes in `mask` (bit n = byte n) not compared; addresses it covers then
+// take no entry of their own (components/esp_eth patch). Call before anything
+// joins those addresses.
+esp_err_t eth_ts_mac_group_add(const uint8_t mac[6], uint8_t mask)
+{
+    for (uint8_t i = 1; i <= EMAC_LL_MAX_MAC_ADDR_NUM; i++) {
+        if (emac_ll_get_addr_filter(&EMAC_MAC, i, NULL, NULL, NULL)) continue;
+        emac_ll_add_addr_filter(&EMAC_MAC, i, mac, mask, false);
+        ESP_LOGI(TAG, "mac filter += %02x:%02x:%02x:%02x:%02x:%02x mask %02x (group)",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], mask);
+        return ESP_OK;
+    }
+    ESP_LOGE(TAG, "mac group filter: table full");
+    return ESP_FAIL;
+}
+
+esp_err_t eth_ts_mac_filter_add(const uint8_t mac[6])
+{
+    uint8_t m[6]; memcpy(m, mac, 6);
+    esp_err_t err = esp_eth_ioctl(s_eth, ETH_CMD_ADD_MAC_FILTER, m);
+    ESP_LOGI(TAG, "mac filter += %02x:%02x:%02x:%02x:%02x:%02x%s",
+             m[0], m[1], m[2], m[3], m[4], m[5], err == ESP_OK ? "" : "  FAILED (table full?)");
+    return err;
+}
+
+// ---------------------------------------------------------------------------
 
 esp_err_t eth_ts_mcast_allow(uint32_t group_ip)
 {
@@ -862,7 +906,6 @@ esp_err_t eth_ts_mcast_allow(uint32_t group_ip)
 // DMA directions, wait until neither is mid-transfer, then reset the whole
 // system, bus included (rst:0x3), as a watchdog would.
 // ---------------------------------------------------------------------------
-#include "hal/emac_ll.h"
 #include "esp_rom_sys.h"
 #include "esp_rom_uart.h"
 void eth_ts_reboot(void)

@@ -23,6 +23,7 @@ idf_component_register(
         "telem.c"
         "console.c"
         "web.c"
+        "usbnic.c"
         "sync_led.c"
     INCLUDE_DIRS "."
     LDFRAGMENTS "linker.lf"

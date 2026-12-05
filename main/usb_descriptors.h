@@ -14,5 +14,15 @@
 #define UAC2_EP_IN           0x82
 #define UAC2_FB_INTERVAL     4      /* 2^(4-1) microframes = 1 ms */
 
+/* USB network adapter (CDC-NCM), when switched on (usbnic.c) */
+#define NCM_ITF              3      /* + 4: data */
+#define NCM_EP_NOTIF         0x83
+#define NCM_EP_OUT           0x03
+#define NCM_EP_IN            0x84
+
 #include <stdint.h>
+#include <stdbool.h>
 void usb_desc_set_serial(const uint8_t mac[6]);
+/* With the network adapter: another product id (hosts cache descriptors per
+ * id), five interfaces, and the computer's MAC address as a string. */
+void usb_desc_set_nic(bool on, const uint8_t host_mac[6]);

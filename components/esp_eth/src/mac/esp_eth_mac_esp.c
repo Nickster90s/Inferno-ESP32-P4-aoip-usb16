@@ -182,11 +182,31 @@ err:
     return ret;
 }
 
+/* N-Series USB16 PATCH: an address a GROUP filter already passes (an entry
+ * with masked bytes, eth_ts_mac_group_add) takes no entry of its own. The
+ * EMAC has 8 entries and no hash filter; AVB streams (91:e0:f0:00:xx:xx) and
+ * link-local IP multicast (01:00:5e:00:00:xx, which lwIP joins itself) each
+ * share one, so the computer's address on the USB network adapter fits. */
+#include "hal/emac_ll.h"
+static bool emac_esp32_group_covers(emac_esp32_t *emac, const uint8_t *addr)
+{
+    for (uint8_t i = 1; i <= EMAC_LL_MAX_MAC_ADDR_NUM; i++) {
+        uint8_t a[6], mask = 0; bool src = false;
+        if (!emac_ll_get_addr_filter(emac->hal.mac_regs, i, a, &mask, &src) || src || !mask) continue;
+        bool match = true;
+        for (int b = 0; b < 6 && match; b++)
+            if (!(mask & (1u << b)) && a[b] != addr[b]) match = false;
+        if (match) return true;
+    }
+    return false;
+}
+
 static esp_err_t emac_esp32_add_mac_filter(esp_eth_mac_t *mac, uint8_t *addr)
 {
     esp_err_t ret = ESP_OK;
     emac_esp32_t *emac = __containerof(mac, emac_esp32_t, parent);
     ESP_RETURN_ON_ERROR(emac_esp32_lock_multi_reg(emac), TAG, "failed to lock multiple register access");
+    if (emac_esp32_group_covers(emac, addr)) goto err;      // N-Series USB16 PATCH (ret is ESP_OK)
     ESP_GOTO_ON_ERROR(emac_hal_add_addr_da_filter_auto(&emac->hal, addr), err, TAG, "failed to add MAC filter");
 err:
     emac_esp32_unlock_multi_reg(emac);
@@ -198,8 +218,8 @@ static esp_err_t emac_esp32_rm_mac_filter(esp_eth_mac_t *mac, uint8_t *addr)
     esp_err_t ret = ESP_OK;
     emac_esp32_t *emac = __containerof(mac, emac_esp32_t, parent);
     ESP_RETURN_ON_ERROR(emac_esp32_lock_multi_reg(emac), TAG, "failed to lock multiple register access");
-    ESP_GOTO_ON_ERROR(emac_hal_rm_addr_da_filter_auto(&emac->hal, addr), err, TAG, "failed to remove MAC filter");
-err:
+    ret = emac_hal_rm_addr_da_filter_auto(&emac->hal, addr);
+    if (ret != ESP_OK && emac_esp32_group_covers(emac, addr)) ret = ESP_OK;  // N-Series USB16 PATCH: never had an entry
     emac_esp32_unlock_multi_reg(emac);
     return ret;
 }

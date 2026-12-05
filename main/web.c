@@ -11,6 +11,8 @@
 // so the capture side is muted for the whole update; it ends in a restart anyway.
 
 #include "web.h"
+#include "usbnic.h"
+#include "audio_out.h"
 #include "app_config.h"
 #include "jitterbuf.h"
 #include "media_clock.h"
@@ -144,7 +146,14 @@ static esp_err_t status_get(httpd_req_t *req)
         o += snprintf(buf + o, 3072 - o, "%s{\"name\":\"%s\",\"tx_channel\":\"%s\",\"tx_device\":\"%s\"}",
                       i ? "," : "", name, a, b);
     }
-    o += snprintf(buf + o, 3072 - o, "]}");
+    usbnic_stats_t nic; usbnic_get_stats(&nic);
+    char lr[48] = "";
+    for (int i = 0; i < 16 && i < nic.last_refused_len; i++) snprintf(lr + 3 * i, 4, "%02x ", nic.last_refused[i]);
+    snprintf(lr + 3 * (nic.last_refused_len < 16 ? nic.last_refused_len : 16), 8, "/%u", nic.last_refused_len);
+    o += snprintf(buf + o, 3072 - o,
+        "],\"usbnic\":{\"on\":%d,\"next\":%d,\"up\":%d,\"to_host\":%u,\"from_host\":%u,\"refused\":%u,\"dropped\":%u,\"last_refused\":\"%s\"}}",
+        (int)nic.on, (int)usbnic_setting(), (int)nic.up, (unsigned)nic.to_host, (unsigned)nic.from_host,
+        (unsigned)nic.refused, (unsigned)nic.dropped, lr);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     esp_err_t r = httpd_resp_send(req, buf, o);
@@ -165,6 +174,29 @@ static esp_err_t volume_post(httpd_req_t *req)
 
 // ---------------------------------------------------------------------------
 // Firmware update
+
+static void restart_task(void *arg);
+
+// USB network adapter on/off: stored, then a restart (the USB descriptor
+// changes, the computer sees a new device).
+static esp_err_t usbnic_post(httpd_req_t *req)
+{
+    char q[32], v[8];
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK ||
+        httpd_query_key_value(q, "on", v, sizeof(v)) != ESP_OK) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "on=0 or on=1");
+    }
+    const bool on = v[0] == '1';
+    if (usbnic_set_setting(on) != ESP_OK) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "could not store the setting");
+    }
+    ESP_LOGW(TAG, "USB network adapter %s: restarting", on ? "on" : "off");
+    httpd_resp_sendstr(req, "ok, restarting");
+    xTaskCreatePinnedToCore(restart_task, "restart", 2048, NULL, AP_PRIO_CONTROL, NULL, AP_CORE_CONTROL);
+    return ESP_OK;
+}
 
 static void restart_task(void *arg)
 {
@@ -328,6 +360,10 @@ static void confirm_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(60000));
         const uint32_t hits = s_status_hits;
         while (s_status_hits == hits) vTaskDelay(pdMS_TO_TICKS(1000));
+        // Confirming erases a flash sector, which stalls the USB interrupt
+        // for ~13 ms. The USB driver recovers from that since 2026-12-05
+        // (components/espressif__tinyusb dcd_dwc2.c: RX FIFO flush after a
+        // run of dropped isochronous packets); before, playback died here.
         esp_ota_mark_app_valid_cancel_rollback();
         ESP_LOGW(TAG, "new firmware confirmed");
     }
@@ -354,6 +390,7 @@ esp_err_t web_start(void)
         { .uri = "/api/volume",   .method = HTTP_POST, .handler = volume_post },
         { .uri = "/api/update",   .method = HTTP_POST, .handler = update_post },
         { .uri = "/api/previous", .method = HTTP_POST, .handler = previous_post },
+        { .uri = "/api/usbnic",   .method = HTTP_POST, .handler = usbnic_post },
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++)
         httpd_register_uri_handler(h, &uris[i]);
