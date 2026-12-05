@@ -91,6 +91,12 @@ back up; allow about 90 s before judging audio.
   Received audio is decoded in the EMAC receive task before lwIP sees it.
 - **Control plane** (discovery, routing, latency, sample rate, web page,
   signed firmware update) is the DAC8's.
+- **Web page firmware choice** (since 1.0.3): AoIP (products `usb16` /
+  `usb16v3`) or AVB / Milan (`avbusb16` / `avbusb16v3`, the AVB16 firmware in
+  `../esp32p4-avb-usb16`, which has the same page). Both accept each other's
+  signed image, so the board switches without USB. A new image is confirmed
+  after 60 s and one visit of its page. Releases: `tools/release.sh "notes"`
+  writes `dist/usb16*/`.
 
 One sample rate per boot: the network's. It is chosen in the controller, stored
 in flash, and the USB device re-enumerates at the new rate after the restart.
