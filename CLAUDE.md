@@ -252,6 +252,36 @@ with one clock.
   almost in step, and that sent the hunt after the wrong suspect for a while.
   "Task ready, lower task running, no yield pending" = a missed reschedule.
 
+### Flash writes stop the chip (2026-12-09)
+- **Every flash write or erase stops both cores and every interrupt that is
+  not in IRAM** (cache off; flash auto-suspend is not supported on the P4 in
+  IDF 5.5, and the flash is a GD part). Measured while patching in Dante
+  Controller with 1.2.1: NVS rewrote the 1536-byte subscription blob per
+  channel, 10-47 ms each -- USB, sender and receive stopped, the DAC8 fed from
+  us played late packets, once the Mac's playback endpoint stayed dead.
+- **Subscriptions live in a log in raw flash** (`substore.c`): the last
+  64 KiB of the 16 MB, outside the partition table (all four firmwares end
+  at 0x620000; checked at boot). 128-byte records, newest wins, two halves;
+  erasing only at boot. A patch is stored 2 s after the last change
+  (`SAVE_QUIET_MS`), one record per changed channel, ~0.5 ms stall each.
+  Migrated from NVS on the first boot (NVS left as it was).
+- **The 250 us tick interrupt must run on core 1, the sender's core**
+  (`tick_setup()` from `tx_task`). On core 0 the sender was lost for up to
+  11.6 s: a flash write begun on core 1 suspends core 1's scheduler; core 0
+  resumes first, and a tick in that window parks the sender on core 0's
+  `xPendingReadyList` (IDF FreeRTOS `vTaskGenericNotifyGiveFromISR` uses the
+  CURRENT core's list for a task pinned to the other), which only core 0's
+  next `xTaskResumeAll()` drains -- the next flash write. **Any ISR that
+  wakes a task pinned to the other core has this hole.**
+- **Lost USB playback packets must not move the write head back**
+  (`tud_audio_rx_packet_isr`): a stall loses host packets without a trace;
+  the head is now pushed along the clock over the missing packets. Before,
+  it lagged ~48 frames and the sender sent silence until the regulator
+  caught up: ~200 ms per 0.5 ms stall.
+- Still stalling: other NVS writes (latency, rate, encoding, multicast flows,
+  USB adapter switch) and the OTA confirmation (otadata erase, 24 ms, once
+  per update). Moving them to the store is open.
+
 ### ESP32-P4 cache and memory
 - Internal RAM is behind an L1 cache; DMA memory has a **non-cached alias at
   address + 0x40000000** (`CACHE_LL_L2MEM_NON_CACHE_ADDR`). The driver patches
@@ -530,16 +560,10 @@ with one clock.
    Dante Controller, loop tests in both encodings (`looptest.py` bits 24 /
    32) through the Prodigy at the same encoding, and the Prodigy's view
    (`prodigy_hb.py`). Then: a live switch without restart, like the Prodigy.
-8. **Subscribing disturbs transmit** (2026-12-09, 1.2.1, Mac playing via
-   USB16 -> DAC8 at 0.5 ms, PCM 32): patching our RX 1-2 to `UBox-Nick-DVS`
-   TX 1-2 in Dante Controller made `rescued` jump 1 -> 2043 in one go,
-   `ringjump` 8 -> 26, `resync` 0 -> 2; the DAC8 counted +74 late and
-   +52 000 underrun frames -- audible on the DAC8 -- and then all stood still
-   again. Suspect: the subscribe path (mDNS queries 3 s per channel, flow
-   request) holding core 1 while the audio task was ready -- the missed
-   reschedule from "Tasks, cores, priorities" by another route. Also: the
-   DVS flow keeps losing packets (`rx flows missed` +20 per ~10 s, tightest
-   margin 39 of 96 frames at the 1 ms it imposes); not seen from the Prodigy.
+8. (Solved 2026-12-09, 1.2.4: patching while streaming is inaudible -- see
+   "Flash writes stop the chip". Left: a flash stall can make the playback
+   hook count buffered packets as lost (`lost` +42 once, level +11 for a
+   moment, nothing audible); the DVS flow still loses packets at 0.5 ms.)
 6. Small: the `p4v3` defaults untested here; `media_clock.c` still carries the
    DAC8's `dma_depth` plumbing (always 0).
 

@@ -225,6 +225,40 @@ int aoip_tx_describe(char *out, int cap)
     return o;
 }
 
+// RESCUE / STALL DIAGNOSTICS (aoip_tx_stall_report). At every rescue the
+// interrupt notes which task core 1 is running (the one holding the sender
+// off) and how many rescues came in a row; the sender notes every wake gap
+// over 1 ms with its time. Printed and cleared by the status task.
+#define RESC_SLOTS 6
+static TaskHandle_t s_resc_task[RESC_SLOTS];
+static uint32_t     s_resc_n[RESC_SLOTS], s_resc_other;
+static uint32_t     s_resc_run, s_resc_run_max;
+static int64_t      s_resc_first_t, s_resc_last_t;
+#define GAP_LOG 8
+static struct { uint32_t t_ms, gap_us; } s_gap_log[GAP_LOG];
+static volatile uint32_t s_gap_n;
+
+int aoip_tx_stall_report(char *out, int cap)
+{
+    int o = 0;
+    static uint32_t gap_seen;
+    const uint32_t gn = s_gap_n;
+    if (gap_seen + GAP_LOG < gn) { o += snprintf(out + o, cap - o, "(%u gaps lost) ", (unsigned)(gn - GAP_LOG - gap_seen)); gap_seen = gn - GAP_LOG; }
+    for (; gap_seen < gn && o < cap - 32; gap_seen++)
+        o += snprintf(out + o, cap - o, "gap %u us @%u ms; ", (unsigned)s_gap_log[gap_seen % GAP_LOG].gap_us,
+                      (unsigned)s_gap_log[gap_seen % GAP_LOG].t_ms);
+    if (s_resc_first_t) {
+        o += snprintf(out + o, cap - o, "rescues %u..%u ms, run max %u:", (unsigned)(s_resc_first_t / 1000),
+                      (unsigned)(s_resc_last_t / 1000), (unsigned)s_resc_run_max);
+        for (int i = 0; i < RESC_SLOTS && s_resc_task[i] && o < cap - 24; i++)
+            o += snprintf(out + o, cap - o, " %s %u", pcTaskGetName(s_resc_task[i]), (unsigned)s_resc_n[i]);
+        if (s_resc_other) o += snprintf(out + o, cap - o, " other %u", (unsigned)s_resc_other);
+        for (int i = 0; i < RESC_SLOTS; i++) { s_resc_task[i] = NULL; s_resc_n[i] = 0; }
+        s_resc_other = 0; s_resc_run_max = 0; s_resc_first_t = 0;
+    }
+    return o;
+}
+
 void aoip_tx_get_stats(aoip_tx_stats_t *out)
 {
     *out = s_st;
@@ -276,6 +310,7 @@ static volatile int64_t s_isr_t;
 // wakes it has given, the task copies the count when it runs.
 static volatile uint32_t s_isr_seq, s_task_seq;
 
+
 static bool IRAM_ATTR tx_timer_cb(gptimer_handle_t tm, const gptimer_alarm_event_data_t *ev, void *arg)
 {
     (void)tm; (void)ev; (void)arg;
@@ -289,18 +324,35 @@ static bool IRAM_ATTR tx_timer_cb(gptimer_handle_t tm, const gptimer_alarm_event
     // to reschedule. With the priorities as they are now (see aoip_tx_start)
     // this should never count; it bounds the damage at one period if the
     // kernel's missed reschedule finds another way in.
-    if (s_isr_seq != s_task_seq) { s_st.wake_rescues++; esp_crosscore_int_send_yield(1); }
-    s_isr_seq++;
     BaseType_t hp = pdFALSE;
+    if (s_isr_seq != s_task_seq) {
+        s_st.wake_rescues++; hp = pdTRUE;       // this ISR runs on core 1 (aoip_tx_start): yield on return
+        TaskHandle_t h = xTaskGetCurrentTaskHandleForCore(1);
+        int i = 0;
+        while (i < RESC_SLOTS && s_resc_task[i] && s_resc_task[i] != h) i++;
+        if (i < RESC_SLOTS) { s_resc_task[i] = h; s_resc_n[i]++; } else s_resc_other++;
+        if (++s_resc_run > s_resc_run_max) s_resc_run_max = s_resc_run;
+        if (!s_resc_first_t) s_resc_first_t = t;
+        s_resc_last_t = t;
+    } else s_resc_run = 0;
+    s_isr_seq++;
     vTaskNotifyGiveFromISR(s_tx_task, &hp);
     return hp == pdTRUE;
 }
 
 static int64_t s_pass_end;
 
+static void tick_setup(esp_err_t *out);
+static volatile esp_err_t s_tick_err;
+
 static void tx_task(void *arg)
 {
     (void)arg;
+    {   // the 250 us tick, with its interrupt on THIS core (see aoip_tx_start)
+        esp_err_t e = ESP_FAIL;
+        tick_setup(&e);
+        s_tick_err = e;
+    }
     static uint8_t pkt[HDR_LEN + AP_MAX_CH_PER_FLOW * 64 * 4] __attribute__((aligned(4)));
     const uint32_t rate = rate_hz();
     const int64_t  delay = tx_delay_frames();
@@ -319,6 +371,11 @@ static void tx_task(void *arg)
             static int64_t last;
             const int64_t t = esp_timer_get_time();
             if (last && (uint32_t)(t - last) > s_st.wake_gap_max_us) s_st.wake_gap_max_us = (uint32_t)(t - last);
+            if (last && t - last > 1000) {
+                const uint32_t k = s_gap_n % GAP_LOG;
+                s_gap_log[k].t_ms = (uint32_t)(t / 1000); s_gap_log[k].gap_us = (uint32_t)(t - last);
+                s_gap_n++;
+            }
             if (s_pass_end && (uint32_t)(s_pass_end - last) > s_st.pass_max_us) s_st.pass_max_us = (uint32_t)(s_pass_end - last);
             const uint32_t lat = (uint32_t)(t - s_isr_t);       // timer interrupt -> this task running
             if (lat > s_st.wake_latency_max_us && lat < 100000) s_st.wake_latency_max_us = lat;
@@ -760,6 +817,24 @@ static void server_task(void *arg)
 }
 
 // The audio task and its 250 us timer: pump + sender. Needs no address.
+static volatile esp_err_t s_tick_err = ESP_ERR_NOT_FINISHED;
+
+static void tick_setup(esp_err_t *out)
+{
+    const gptimer_config_t tc = { .clk_src = GPTIMER_CLK_SRC_DEFAULT, .direction = GPTIMER_COUNT_UP,
+                                  .resolution_hz = 1000000, .intr_priority = 3 };
+    gptimer_handle_t tm;
+    *out = gptimer_new_timer(&tc, &tm);
+    if (*out != ESP_OK) return;
+    const gptimer_event_callbacks_t cb = { .on_alarm = tx_timer_cb };
+    *out = gptimer_register_event_callbacks(tm, &cb, NULL);     // allocates the interrupt on THIS core
+    if (*out != ESP_OK) return;
+    const gptimer_alarm_config_t ac = { .alarm_count = 250, .reload_count = 0, .flags.auto_reload_on_alarm = true };
+    *out = gptimer_set_alarm_action(tm, &ac);
+    if (*out == ESP_OK) *out = gptimer_enable(tm);
+    if (*out == ESP_OK) *out = gptimer_start(tm);
+}
+
 esp_err_t aoip_tx_start(void)
 {
     s_bps = rate_enc_bytes();
@@ -796,16 +871,21 @@ esp_err_t aoip_tx_start(void)
     // and the list was looked at again), then ~400 callbacks replayed at
     // once. Audio gone for 100 ms each way. A general-purpose timer with
     // auto-reload has no list to lose an entry from.
-    const gptimer_config_t tc = { .clk_src = GPTIMER_CLK_SRC_DEFAULT, .direction = GPTIMER_COUNT_UP,
-                                  .resolution_hz = 1000000, .intr_priority = 3 };
-    gptimer_handle_t tm;
-    ESP_ERROR_CHECK(gptimer_new_timer(&tc, &tm));
-    const gptimer_event_callbacks_t cb = { .on_alarm = tx_timer_cb };
-    ESP_ERROR_CHECK(gptimer_register_event_callbacks(tm, &cb, NULL));
-    const gptimer_alarm_config_t ac = { .alarm_count = 250, .reload_count = 0, .flags.auto_reload_on_alarm = true };
-    ESP_ERROR_CHECK(gptimer_set_alarm_action(tm, &ac));
-    ESP_ERROR_CHECK(gptimer_enable(tm));
-    return gptimer_start(tm);
+    //
+    // ITS INTERRUPT RUNS ON CORE 1, the sender's own core (allocated there by
+    // tick_setup(), called from the sender task). On core 0 it lost the sender for up to
+    // 11.6 s (2026-12-09, patching in the controller while streaming): a flash
+    // write started on core 1 suspends core 1's scheduler; core 0 resumes
+    // first, and a tick in that window finds the sender's core suspended, so
+    // FreeRTOS parks the task on xPendingReadyList[CURRENT core] = core 0's
+    // (vTaskGenericNotifyGiveFromISR). Only core 0's next xTaskResumeAll()
+    // drains that list -- the next flash operation, seconds or minutes later --
+    // and until then every tick only bumps the count of a task that is neither
+    // blocked nor in a ready list. From core 1 the task lands on core 1's own
+    // pending list, which core 1 drains when it resumes. The sender task sets
+    // the timer up itself, first thing (tx_task); we wait for its answer.
+    for (int i = 0; i < 100 && s_tick_err == ESP_ERR_NOT_FINISHED; i++) vTaskDelay(pdMS_TO_TICKS(10));
+    return s_tick_err;
 }
 
 // The flow server: once there is an address.

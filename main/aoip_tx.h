@@ -63,6 +63,8 @@ void aoip_tx_silence_to(uint64_t now);                                      // h
 void aoip_tx_write_at(const uint8_t *le32, uint32_t nframes, int64_t idx);   // from the USB ISR
 
 void aoip_tx_get_stats(aoip_tx_stats_t *out);
+// Wake gaps > 1 ms and rescues (with the task core 1 ran) since the last call; 0 = none.
+int aoip_tx_stall_report(char *out, int cap);
 int  aoip_tx_describe(char *out, int cap);      // one line: every flow, its packets and errors
 
 // How far ahead of nominal (timestamp + fpp) packets are sent. Bench knob.

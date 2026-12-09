@@ -169,6 +169,7 @@ static void status_task(void *arg)
             int mb; bool fd; eth_ts_link_info(&mb, &fd);
             extern uint32_t eth_ts_riwt(void);
             if (aoip_tx_describe(fl, sizeof(fl))) ESP_LOGI(TAG, "link %d %s  riwt %u  flows %s", mb, fd ? "FULL" : "HALF", (unsigned)eth_ts_riwt(), fl);
+            if (aoip_tx_stall_report(fl, sizeof(fl))) ESP_LOGW(TAG, "STALL %s", fl);
             t0 = t;
         }
         {

@@ -208,6 +208,23 @@ bool IRAM_ATTR tud_audio_rx_packet_isr(uint8_t func_id, const uint8_t *buf, uint
         // First packet, or more than 1 ms off: place the stream on the clock.
         s_wh = S - n; s_wh_valid = true; s_lvl_f_q8 = 0; s_integ_q8 = 0;
         s_st.play_steps++;
+    } else {
+        // PACKETS THAT NEVER CAME. While the chip is stalled (a flash write
+        // stops every interrupt that is not in IRAM, this one included) the
+        // host's packets are lost without a trace: no zero-length packet, no
+        // failed transfer. Without this the write head stayed where the last
+        // packet left it, up to 48 frames behind the clock; the sender found
+        // nothing written and sent silence until the feedback regulator had
+        // pulled the level back -- ~200 ms of silence per 0.5 ms stall
+        // (2026-12-09, patching in the controller). Leave the missing packets'
+        // place empty instead, as for an empty packet below. Normal jitter
+        // keeps the level within -2..+1 frames, far from 1.5 packets.
+        const int64_t behind = S - (s_wh + (int64_t)n);
+        if (behind > (int64_t)(nom + nom / 2)) {
+            const int64_t k = (behind + nom / 2) / nom;
+            s_wh += k * (int64_t)nom;
+            s_st.play_underruns += (uint32_t)k;
+        }
     }
     if (n) {
         aoip_tx_write_at(buf, n, s_wh);
