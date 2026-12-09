@@ -530,6 +530,16 @@ with one clock.
    Dante Controller, loop tests in both encodings (`looptest.py` bits 24 /
    32) through the Prodigy at the same encoding, and the Prodigy's view
    (`prodigy_hb.py`). Then: a live switch without restart, like the Prodigy.
+8. **Subscribing disturbs transmit** (2026-12-09, 1.2.1, Mac playing via
+   USB16 -> DAC8 at 0.5 ms, PCM 32): patching our RX 1-2 to `UBox-Nick-DVS`
+   TX 1-2 in Dante Controller made `rescued` jump 1 -> 2043 in one go,
+   `ringjump` 8 -> 26, `resync` 0 -> 2; the DAC8 counted +74 late and
+   +52 000 underrun frames -- audible on the DAC8 -- and then all stood still
+   again. Suspect: the subscribe path (mDNS queries 3 s per channel, flow
+   request) holding core 1 while the audio task was ready -- the missed
+   reschedule from "Tasks, cores, priorities" by another route. Also: the
+   DVS flow keeps losing packets (`rx flows missed` +20 per ~10 s, tightest
+   margin 39 of 96 frames at the 1 ms it imposes); not seen from the Prodigy.
 6. Small: the `p4v3` defaults untested here; `media_clock.c` still carries the
    DAC8's `dma_depth` plumbing (always 0).
 
