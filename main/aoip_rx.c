@@ -62,11 +62,12 @@ static volatile uint32_t s_peak_hb[AP_NCH];     // the same, for the heartbeat's
 static aoip_rx_stats_t s_st;
 static uint8_t s_rxbuf[1600];
 
-// The word-wise decode (jb_write_be24_words) needs a multiple of 4 slots on
-// consecutive channels starting at a multiple of 4.
+// The word-wise decode needs consecutive channels; PCM 24
+// (jb_write_be24_words) also a multiple of 4 slots. The S32 ring makes any
+// first channel word aligned.
 static uint16_t fastw_of(uint8_t nslots, const int8_t *map)
 {
-    if (nslots == 0 || (nslots & 3) || map[0] < 0 || (map[0] & 3) || map[0] + nslots > AP_NCH) return 0;
+    if (nslots == 0 || (rate_enc_bytes() == 3 && (nslots & 3)) || map[0] < 0 || map[0] + nslots > AP_NCH) return 0;
     for (int i = 1; i < nslots; i++) if (map[i] != map[0] + i) return 0;
     return (uint16_t)((nslots << 8) | map[0]);
 }
@@ -145,7 +146,8 @@ static void handle_packet(flow_t *fl, const uint8_t *buf, int len)
     // The packet must be EXACTLY fpp frames of nslots channels. Checking only
     // divisibility would let a packet in the previous layout through during a
     // remap -- 2 slots x 32 frames is also 1 slot x 64 -- and scramble it.
-    uint32_t per_frame = nslots * 3;
+    const uint32_t bps = rate_enc_bytes();
+    uint32_t per_frame = nslots * bps;
     if (per_frame == 0 || h.sample_bytes != per_frame * fl->fpp) {
         s_st.wrong_len++;
         return;
@@ -155,7 +157,7 @@ static void handle_packet(flow_t *fl, const uint8_t *buf, int len)
     uint64_t idx = aoip_ts_to_samples(h.seconds, h.subsec_samples, rate_hz());
 
     account(fl, idx, nframes);
-    if (!jb_write(idx, nframes, nslots, map, h.samples)) fl->missed++;
+    if (!jb_write(idx, nframes, nslots, map, h.samples, bps)) fl->missed++;
 
     // Input meter: what the transmitter actually sent. Silence here and the
     // fault is upstream (nothing playing into that AoIP channel).
@@ -166,7 +168,7 @@ static void handle_packet(flow_t *fl, const uint8_t *buf, int len)
         if (ch < 0 || ch >= AP_NCH) continue;
         uint32_t pk = s_peak_in[ch];
         for (uint32_t f = 0; f < nframes; f++) {
-            const uint8_t *p = h.samples + (f * nslots + s) * 3;
+            const uint8_t *p = h.samples + (f * nslots + s) * bps;
             int32_t v = (int32_t)(((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8)) >> 8;
             uint32_t a = (uint32_t)(v < 0 ? -v : v);
             if (a > pk) pk = a;
@@ -252,13 +254,16 @@ bool aoip_rx_fast_words(uint16_t dst_port, uint32_t src_ip_be, uint16_t src_port
     if (!fw || !fl->active || fl->sock < 0 || !fl->have_src) return false;
     if (fl->src.sin_addr.s_addr != src_ip_be || fl->src.sin_port != htons(src_port)) return false;
     const uint32_t nslots = fw >> 8, ch0 = fw & 0xff, nframes = fl->fpp;
-    if (plen != AOIP_AUDIO_HDR_LEN + nslots * 3 * nframes) return false;
+    const uint32_t bps = rate_enc_bytes();
+    if (plen != AOIP_AUDIO_HDR_LEN + nslots * bps * nframes) return false;
 
     const uint64_t idx = aoip_ts_to_samples(sec, sub, rate_hz());
     account(fl, idx, nframes);
     const bool meter = (fl->packets & 7) == 0;
     uint32_t pk[AP_MAX_CH_PER_FLOW];
-    if (!jb_write_be24_words(idx, nframes, nslots, ch0, src, meter ? pk : NULL)) fl->missed++;
+    const bool ok = bps == 4 ? jb_write_be32_words(idx, nframes, nslots, ch0, src, meter ? pk : NULL)
+                             : jb_write_be24_words(idx, nframes, nslots, ch0, src, meter ? pk : NULL);
+    if (!ok) fl->missed++;
     else if (meter) {
         for (uint32_t s = 0; s < nslots; s++) {
             if (pk[s] > s_peak_in[ch0 + s]) s_peak_in[ch0 + s] = pk[s];

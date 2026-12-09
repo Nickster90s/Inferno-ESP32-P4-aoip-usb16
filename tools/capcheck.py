@@ -1,6 +1,6 @@
 import numpy as np, sys
-r=np.fromfile(sys.argv[1],np.uint8); r=r[:len(r)//48*48].reshape(-1,16,3).astype(np.int32)
-v=(r[...,0]|r[...,1]<<8|r[...,2]<<16); v=np.where(v>=1<<23, v-(1<<24), v)
+# a raw 16-channel S32_LE capture (USB16 is 32 bit); levels from the top 24 bits
+v=np.fromfile(sys.argv[1],"<i4"); v=(v[:len(v)//16*16].reshape(-1,16)>>8).astype(np.int32)
 print("frames",len(v),"= %.3f s"%(len(v)/96000))
 if len(v)==0: sys.exit()
 pk=np.abs(v).max(axis=0); print("peak dBFS per ch:", [int(round(20*np.log10(p/8388608))) if p else -999 for p in pk])

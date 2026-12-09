@@ -17,7 +17,8 @@
 // ---------------------------------------------------------------------------
 
 #define AP_NCH              16          // 16 receive channels -> USB capture
-#define AP_BITS_PER_SAMPLE  24          // AoIP wire format, MSB-justified BE
+#define AP_BITS_PER_SAMPLE  24          // NATIVE encoding (descriptor / mDNS "enc"); the live one is rate_enc_bits()
+#define AP_ENC_DEFAULT      24          // wire encoding until the controller sets PCM 32 (NVS)
 
 // ---------------------------------------------------------------------------
 // SAMPLE RATE -- one per boot

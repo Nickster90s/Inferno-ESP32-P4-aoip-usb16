@@ -1,18 +1,21 @@
 #!/usr/bin/python3
 """Compare play.raw / rec.raw from looptest.py, in 5 s blocks (constant memory).
-   loopan.py <dir> <secs> [channels, default all 16]
+   loopan.py <dir> <secs> [channels, default all 16] [rate] [bits 32|24]
+   USB16: both files are S32_LE whatever bits says (24 = low byte 0, made by looptest.py 24)
 Reports per checked channel the events (time s, slip in frames, samples until back in sync)."""
 import numpy as np, sys
-RATE=96000; NCH=16; d=sys.argv[1]; secs=int(sys.argv[2]); n=RATE*secs
-chans=[int(c)-1 for c in sys.argv[3].split(",")] if len(sys.argv)>3 else list(range(NCH))
-P=np.memmap(d+"/play.raw",np.uint8,"r"); R=np.memmap(d+"/rec.raw",np.uint8,"r")
-P=P[:len(P)//48*48].reshape(-1,NCH,3); R=R[:len(R)//48*48].reshape(-1,NCH,3)
+NCH=16; d=sys.argv[1]; secs=int(sys.argv[2])
+chans=[int(c)-1 for c in sys.argv[3].split(",")] if len(sys.argv)>3 and sys.argv[3]!="all" else list(range(NCH))
+RATE=int(sys.argv[4]) if len(sys.argv)>4 else 96000
+BITS=int(sys.argv[5]) if len(sys.argv)>5 else 32
+n=RATE*secs
+P=np.memmap(d+"/play.raw","<i4","r"); R=np.memmap(d+"/rec.raw","<i4","r")
+P=P[:len(P)//NCH*NCH].reshape(-1,NCH); R=R[:len(R)//NCH*NCH].reshape(-1,NCH)
 n=min(n,len(P))
 def seg(M,c,a,b):
     a=max(a,0); b=min(b,len(M))
     if b<=a: return np.zeros(0,np.int32)
-    r=M[a:b,c,:].astype(np.int32); v=r[:,0]|r[:,1]<<8|r[:,2]<<16
-    return np.where(v>=1<<23,v-(1<<24),v)
+    return np.asarray(M[a:b,c],np.int64)
 def find(c,k0,guess,span):
     """offset o such that rec[o+k0 .. +48] == play[k0 .. +48], searched around guess"""
     key=seg(P,c,k0,k0+48)

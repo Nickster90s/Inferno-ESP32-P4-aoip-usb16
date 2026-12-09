@@ -44,8 +44,12 @@ static void build_hexid(void)
 // `update`: the record exists, replace its TXT (announced by the library).
 static void chan_record(int ch, bool update)
 {
-    char rate[12], lat[16], fpp[12], nm[8], inst[64], id[8], bkey[12] = "", bval[8] = "";
+    char rate[12], lat[16], fpp[12], nm[8], inst[64], id[8], bkey[12] = "", bval[8] = "", en[12], pcm[16];
     snprintf(rate, sizeof(rate), "%u", (unsigned)rate_hz());
+    // Encoding as a Prodigy advertises it (captured 2026-12-09): "en" is the
+    // current one, "enc" stays the native 24, "pcm" is "<bytes per sample> e".
+    snprintf(en, sizeof(en), "%u", (unsigned)rate_enc_bits());
+    snprintf(pcm, sizeof(pcm), "%u e", (unsigned)rate_enc_bytes());
     snprintf(lat, sizeof(lat), "%u", (unsigned)aoip_tx_latency_ns());
     snprintf(fpp, sizeof(fpp), "%u,2", (unsigned)aoip_tx_fpp_max());
     aoip_tx_channel_name((uint16_t)ch, nm, sizeof(nm));
@@ -56,7 +60,7 @@ static void chan_record(int ch, bool update)
     if (bundle) { snprintf(bkey, sizeof(bkey), "b.%u", bundle); snprintf(bval, sizeof(bval), "%u", slot); }
     mdns_txt_item_t txt[] = {
         { "txtvers", "2" }, { "dbcp1", "0x1200" }, { "id", id }, { "dbcp", "0x1004" },
-        { "rate", rate }, { "en", "24" }, { "pcm", "3 4" }, { "enc", "24" },
+        { "rate", rate }, { "en", en }, { "pcm", pcm }, { "enc", "24" },
         { "latency_ns", lat }, { "fpp", fpp }, { "nchan", "8" },
         { bkey, bval },                             // last: left out when the channel is in no bundle
     };
@@ -89,7 +93,8 @@ static void bund_records(void)
         bool have = false; int freek = -1;
         for (int k = 0; k < AP_TX_MAX_MCAST; k++) { if (s_bund[k] == mc[i].id) have = true; else if (!s_bund[k] && freek < 0) freek = k; }
         if (have || freek < 0) continue;
-        char id[8], nch[8], fpp[8], addr[20], port[8], rate[12], lat[16];
+        char id[8], nch[8], fpp[8], addr[20], port[8], rate[12], lat[16], en[12];
+        snprintf(en, sizeof(en), "%u", (unsigned)rate_enc_bits());
         snprintf(inst, sizeof(inst), "%u@%s", mc[i].id, s_name);
         snprintf(id, sizeof(id), "%u", mc[i].id);
         snprintf(nch, sizeof(nch), "%u", mc[i].nch);
@@ -101,7 +106,7 @@ static void bund_records(void)
         snprintf(lat, sizeof(lat), "%u", (unsigned)aoip_tx_latency_ns());
         mdns_txt_item_t txt[] = {
             { "txtvers", "1" }, { "id", id }, { "nchan", nch }, { "latency_ns", lat }, { "fpp", fpp },
-            { "rate", rate }, { "enc", "24" }, { "a.0", addr }, { "p.0", port },
+            { "rate", rate }, { "enc", en }, { "a.0", addr }, { "p.0", port },
         };
         const esp_err_t e = mdns_service_add(inst, MDNS_SVC_BUND, MDNS_PROTO, AOIP_PORT_FLOWS, txt, sizeof(txt) / sizeof(txt[0]));
         if (e != ESP_OK) ESP_LOGE(TAG, "bundle record %s: %s", inst, esp_err_to_name(e));

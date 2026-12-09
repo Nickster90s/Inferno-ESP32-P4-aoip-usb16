@@ -55,12 +55,12 @@ typedef struct {
 esp_err_t aoip_tx_start(void);          // the audio task (pump + sender); no address needed
 esp_err_t aoip_tx_start_server(void);   // the flow server; after the address is known
 
-// From the pump, once per tick: `nframes` of host playback (S24_3LE, AP_NTX
+// From the pump, once per tick: `nframes` of host playback (S32_LE, AP_NTX
 // channels), or NULL for silence. `now` is the PTP sample index of this tick.
-void aoip_tx_write(const uint8_t *le24, uint32_t nframes, uint64_t now);
+void aoip_tx_write(const uint8_t *le32, uint32_t nframes, uint64_t now);
 
 void aoip_tx_silence_to(uint64_t now);                                      // host not playing
-void aoip_tx_write_at(const uint8_t *le24, uint32_t nframes, int64_t idx);   // from the USB ISR
+void aoip_tx_write_at(const uint8_t *le32, uint32_t nframes, int64_t idx);   // from the USB ISR
 
 void aoip_tx_get_stats(aoip_tx_stats_t *out);
 int  aoip_tx_describe(char *out, int cap);      // one line: every flow, its packets and errors

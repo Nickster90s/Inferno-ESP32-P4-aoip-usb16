@@ -2,7 +2,8 @@
 
 A Waveshare ESP32-P4-ETH that shows up on a computer as a 16-in / 16-out USB
 sound card and on the network as a Dante-compatible ("AoIP") device with 16
-transmit and 16 receive channels. 24 bit, **96 kHz is the target** (48 kHz also
+transmit and 16 receive channels. USB is 32 bit (S32_LE); the network carries
+PCM 24 or PCM 32, chosen in the controller. **96 kHz is the target** (48 kHz also
 runs). Started 2026-12-01 as a copy of the 8-channel DAC receiver
 `../esp32p4-aoip-rx` ("DAC8"); the DAC, I2S and APLL were removed and the USB
 host took their place.
@@ -36,6 +37,15 @@ python3 tools/monitor.py --seconds 30      # console, 115200 baud
   check the value landed in the new `sdkconfig`. Kconfig silently ignores
   out-of-range values (see "Descriptor counts").
 - Reboot without flashing: `esptool.py -p /dev/ttyACM0 --after hard_reset chip_id`.
+- **On the Mac** (2026-12-09): console = `/dev/cu.usbmodem5B900389821`; run
+  `python -u tools/monitor.py --port ...` (without `-u` a redirected log stays
+  empty until the script ends). The Mac reaches the board through the USB
+  network adapter (`en27`, link-local); after a restart macOS takes ~1-2
+  minutes to give `en27` an address again. Updating over the web page:
+  `tools/release.sh`, then `curl --data-binary @dist/usb16/N-Series-USB16-<v>.fw
+  http://169.254.3.29/api/update`, and one `/api/status` after 60 s confirms it.
+  The signing key came from the bench PC (`nick@192.168.2.157`,
+  `~/claude/DANTE/esp32p4-aoip-usb16/.secrets/`).
 - The IDF Python env has no numpy. Run the analysis scripts with `/usr/bin/python3`.
 - Flows take ~60–90 s after boot to come back (PTP lock ~20 s, then channel
   lookup at 3 s per channel). Wait ~95 s after a flash before testing.
@@ -61,12 +71,13 @@ python3 tools/monitor.py --seconds 30      # console, 115200 baud
 ### Test tools (`tools/`)
 | script | what it proves |
 |---|---|
-| `looptest.py <secs> hw:3,0 <dir>` | plays a random 24-bit signal on all 16 channels and records all 16 (writes `play.raw`, `rec.raw`) |
-| `loopan.py <dir> <secs> [chans]` | compares them in 5 s blocks (constant memory): dropout events, bad samples, **slips** (time, frames). Its dropout lengths are quantised to 32 samples — do not read meaning into 32/64/96 |
+| `looptest.py <secs> hw:3,0 <dir> [rate] [bits]` | plays a random S32_LE signal on all 16 channels and records all 16 (writes `play.raw`, `rec.raw`). bits 32 (default) = every bit random, for PCM 32 on the wire; **bits 24 = low byte 0, for PCM 24** (a 32-bit signal through a PCM 24 wire is never bit-exact) |
+| `loopan.py <dir> <secs> [chans\|all] [rate] [bits]` | compares them in 5 s blocks (constant memory): dropout events, bad samples, **slips** (time, frames). Its dropout lengths are quantised to 32 samples — do not read meaning into 32/64/96 |
 | `prodigy_hb.py <ip> <secs>` | listens to a device's heartbeat (224.0.0.233:8708): **its** measured latency per flow (0x8003, samples) and missed packets (0x8004). The only trustworthy view of how our transmit looks to a receiver |
 | `txtest.py` | the PC acts as a receiver: requests flows on 4455, checks timestamps and a counter pattern bit-exactly. Tests USB→network without the Prodigy. A 5th flow overloads core 1 — do not run it on top of the Prodigy flows and trust the result |
 | `txlead.py T<us>` / any byte | UDP 7779: set the send lead / dump all counters |
-| `capcheck.py` | levels and zero runs of a raw 16-channel capture |
+| `capcheck.py` | levels and zero runs of a raw 16-channel S32_LE capture |
+| `rtl.c` (`gcc -O2 -o rtl tools/rtl.c -lasound`) | round-trip latency from ONE process (linked playback + capture), from the AVB16 tree: `rtl hw:3,0 96000 256 2 1 S32_LE [secs] [v]` -- not yet run on this device |
 | `mcast.py <ip> create/delete/list/listen` | multicast transmit flows, as the controller would make them; `listen` counts a group's packets |
 | `tx16.py <ip> <my ip> <rate> <flows> <fpp> <secs>` | the PC as N one-channel receivers: accepted flows, packet rate, timestamp steps |
 
@@ -118,7 +129,7 @@ not moving.
   has to be kept half full. Kp 32 LSB/frame, Ti ≈ 4 s; it holds within
   −2..0 frames and settles on the host's clock offset (seen: +55..+85 ppm).
 - **Receive** (`aoip_rx.c`, `jitterbuf.c`): packets are written straight into
-  the ring slot of their timestamp, stored as the USB side wants them (S24_3LE).
+  the ring slot of their timestamp, stored as the USB side wants them (S32_LE; PCM 24 gets a zero low byte).
   The capture hook reads at `now − latency` and zeroes what it read. With the
   host not capturing, `audio_out_pump()` reads and discards to keep the position.
 - **Transmit** (`aoip_tx.c`): a packet stamped T carries ring index
@@ -164,7 +175,8 @@ not moving.
 | Multicast TX flows | up to 4, 8 channels each, 167 us packets, group 239.255.x.y:4321 | `aoip_tx_mcast_*`, `tools/mcast.py` |
 | Send lead | 24 frames = 0.25 ms, max 0.3 ms | `s_lead_frames` |
 | Receive latency default | 0.5 ms (also the minimum; NVS overrides) | `AP_LATENCY_US_DEFAULT`, `rate.c` |
-| Receive ring / TX ring | 2048 / 1024 frames | `AP_RING_FRAMES`, `TXR_FRAMES` |
+| Receive ring / TX ring | 2048 frames S32_LE (128 KiB) / 512 frames in wire order, rows sized for PCM 32 (32 KiB), internal RAM. A 64 KiB TX ring did NOT fit next to the 128 KiB ring (boot abort, ESP_ERR_NO_MEM; 1.1.0 had 90 KB free with 96 + 48 KiB) | `AP_RING_FRAMES`, `TXR_FRAMES` |
+| Wire encoding | PCM 24 (default) or 32, NVS `rate/enc`, latched at boot | `rate_enc_bits()` (`rate.c`) |
 | EMAC descriptors | 48 RX, 20 TX, 1600-byte buffers | `sdkconfig.defaults` |
 | RX interrupt watchdog | 44 (~62 us) | `eth_ts.c` |
 
@@ -325,6 +337,9 @@ with one clock.
   .link by MAC): mDNS shows `_netaudio-arc` of both Prodigys, the
   Switchover and this device; ARC 0x1002 answered by all three (this one via
   the hairpin); a 764 KB web update went over it (AVB16 -> AoIP).
+- Checked by the user 2026-12-09 on **macOS**: the adapter is recognised
+  without a driver, and Dante Controller on the Mac finds and controls the
+  device through it (no other network connection).
 
 ### USB (TinyUSB, DWC2)
 - **A flash erase while the host streams killed USB playback** (until
@@ -380,7 +395,9 @@ with one clock.
   The IN threshold is reset to half at every set-interface; set it again there.
 - Both TinyUSB FIFOs are "overwritable": overruns are silent, the counters
   cannot see them.
-- 16 ch × 24 bit × 96 kHz = 576 bytes per microframe, max packet 624.
+- 16 ch × 32 bit × 96 kHz = 768 bytes per microframe, max packet 832
+  (13 frames). bcdDevice 2 since the switch to 32 bit (hosts cache descriptors
+  per version).
   One USB rate per boot = the network rate.
 
 ### Transmit flows: unicast modes and multicast (2026-12-03)
@@ -413,7 +430,7 @@ with one clock.
   `aoip_mdns_hostname()` still returns the DEVICE name (ARC, flow requests);
   `aoip_mdns_host()` the mDNS host. Tested with ARC 0x1002 (dantectl's
   proto.py) and avahi's `_netaudio-arc` under the new host; Dante Controller
-  itself not yet.
+  on macOS works with it through the USB adapter (user, 2026-12-09).
 - **Update mDNS records in place** (`mdns_service_txt_set_for_host`), never
   remove-all-and-publish: after such a burst a Prodigy and avahi both kept
   the old TXT of some channels although the board answered a direct query
@@ -432,6 +449,48 @@ with one clock.
 - The send lead must stay below `TX_DELAY` minus the pump's run time, or every
   packet is silence with healthy-looking counters.
 - The TX ring index must follow the PTP clock, not the count of frames written.
+- **Encoding set (PCM 24 / 32)**, captured 2026-12-09 from Dante Controller
+  (macOS, via the USB adapter) switching `01-Prodigy1-32` 24 -> 32 -> 24
+  (`~/Desktop/encoding.pcap` on the Mac). Same scheme as the rate set:
+  - Request, unicast to the device's 8700: info opcode `07 2a 00 83 00 00 00 64`,
+    content `u32 1` (set), `u32 bits` (0x20 = 32, 0x18 = 24). Without content
+    0x83 is the query we already answer.
+  - The Prodigy does **not** restart. It multicasts to 224.0.0.231:8702, in
+    this order: `0x0086` (`00000000 08000100 f97d3500`, meaning unknown),
+    `0x0100` (`00010000 00000000`), `0x0080` rate table (unchanged), `0x0082`
+    encoding table, `0x0100` again (`01010000 00200020` -- the same bytes
+    after the switch back to 24), `0x0106` and `0x0120` (both empty).
+  - `0x0082` table: `u16 0x18 (item size), u16 3 (count), u32 current,
+    u32 0, u16 2, u16 0`, then the supported encodings `u32 24, 16, 32`.
+  - ARC: DC re-reads everything afterwards. Only `0x2400` (TX channels) and
+    `0x3400` (RX channels) change: in the shared format block
+    `u32 rate, u8 1, u8 1, u16 0x18, u16 0x400, u16 enc, u16 enc, u16 0xe`
+    the two `enc` fields go 0x18 -> 0x20; the first 0x18 stays. That is our
+    `put_common_descriptor()`; the Prodigy answers 0x2400/0x3400 where we
+    answer 0x2000/0x3000.
+  - mDNS `_netaudio-chan` TXT on the Prodigy: `en` = current (24 / 32),
+    `enc` stays 24, `pcm` = `3 e` / `4 e` (bytes per sample, then 0xe =
+    the descriptor's pcm type). We now advertise the same (it was `pcm=3 4`);
+    `chan_resolve` reads `en` first. Bundle records: only `enc`, set to the
+    current encoding -- not checked against a real device.
+- **Our implementation (2026-12-09, 1.2.1). PCM 32 verified end to end:** both
+  USB16 and the DAC8 (1.2.0) switched to PCM 32 from Dante Controller,
+  restarted, and the DAC8's flow from USB16 came back (request accepted, so
+  32 bit; 6100 packets/s, 0 errors, 0 silent; DAC8 late 0 and no new underrun
+  frames); mDNS `en=32 pcm=4 e enc=24`; heap 66 KB. No bit-exact loop test at
+  PCM 32 yet (needs the Prodigy at PCM 32 and a Linux host). the
+  set is stored in NVS (`rate/enc`) and the device restarts like on a rate
+  switch (`announce_and_restart()` in `aoip_info.c`); the Prodigy switches
+  live, we chose the restart because ring layouts and flow sizes are set up
+  at boot. USB is S32_LE in both encodings. RX ring S32_LE; PCM 24 decodes
+  word-wise as before (now any first channel, still 4n slots), PCM 32 one
+  load per sample for any run of consecutive channels
+  (`jb_write_be32_words`); both checked on the Mac against a byte reference
+  with random data (2.7 M samples, 0 mismatches). TX ring in wire order,
+  `s_bps` bytes per sample. Flow requests must match the current encoding
+  (`bits != rate_enc_bits()` -> refused) and fit 1500-byte IP
+  (`TX_PAYLOAD_MAX`): at PCM 32 the 1 ms mode offers fpp 1/3000 s, not
+  1/2000 s (8 ch x 48 x 4 = 1536 bytes would not fit).
 
 ### Method
 - Measure before theorising; most wrong turns here were plausible guesses.
@@ -456,12 +515,21 @@ with one clock.
 3. (Done 2026-12-03: receive default is 0.5 ms.) The Prodigy sees our packets
    up to 0.43 ms after their timestamp against its 0.5 ms: the thinner margin
    is now on the transmit side.
-4. Soaks of hours; other hosts (macOS, Windows — shared mode stops at 8
+4. Soaks of hours; other hosts (macOS: audio works out of the box, user
+   2026-12-09, no loop test or latency figures yet; Windows — shared mode stops at 8
    channels); 48 kHz re-test; the v3 chip build.
-5. Needs the user: Dante Controller's view of the 16 TX channels (ARC
-   0x2000/0x2010 were ported from the FPGA and never checked against it), of
+5. Needs the user: (Done 2026-12-09: Dante Controller on macOS shows all 16
+   TX channels.) Still open: its view of
    the transmit meters in heartbeat 0x8002, and whether its "Create multicast
    flow" dialog works against this device (so far only `tools/mcast.py`).
+7. **PCM 32 / 32-bit USB on the board.** Done 2026-12-09 with 1.2.1 (web
+   update, confirmed): free internal heap 61.8 KB (1.1.0: 90 KB); macOS
+   re-enumerated (bcdDevice 0.02) as 16 in / 16 out at 96 kHz and streams;
+   mDNS `en=24 enc=24 pcm=3 e`. 1.2.0 aborted at boot (64 KiB TX ring did not
+   fit) and rolled back to 1.1.0 by itself. Still open: switching 24 <-> 32 from
+   Dante Controller, loop tests in both encodings (`looptest.py` bits 24 /
+   32) through the Prodigy at the same encoding, and the Prodigy's view
+   (`prodigy_hb.py`). Then: a live switch without restart, like the Prodigy.
 6. Small: the `p4v3` defaults untested here; `media_clock.c` still carries the
    DAC8's `dma_depth` plumbing (always 0).
 

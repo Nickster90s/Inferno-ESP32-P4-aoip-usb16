@@ -23,12 +23,32 @@
 static const char *TAG = "aoip_tx";
 
 // ---------------------------------------------------------------------------
-// Transmit ring: wire order (24-bit big endian), AP_NTX channels per frame,
-// addressed by absolute sample index like the receive ring.
+// Transmit ring: wire order (big endian, PCM 24 = 3 bytes or PCM 32 = 4 bytes
+// per sample: s_bps, fixed per boot), AP_NTX channels per frame, addressed by
+// absolute sample index like the receive ring. Rows are sized for PCM 32;
+// PCM 24 uses the first 3/4 of each. The host side is S32_LE.
 // ---------------------------------------------------------------------------
-#define TXR_FRAMES   1024                       // 10.7 ms at 96 kHz
+// 512 frames: 5.3 ms at 96 kHz, against TX_DELAY + lead + one packet (< 1 ms).
+// It was 1024 x 48 bytes; at 1024 x 64 (PCM 32 rows) the allocation failed
+// at boot next to the 128 KiB S32 receive ring (1.2.0, ESP_ERR_NO_MEM in
+// aoip_tx_start, rolled back). 512 x 64 = 32 KiB.
+#define TXR_FRAMES   512
 #define TXR_MASK     (TXR_FRAMES - 1)
-#define FRAME_BYTES  (AP_NTX * 3)
+#define FRAME_BYTES  (AP_NTX * 4)
+#define USB_FRAME_BYTES (AP_NTX * 4)            // S32_LE from the host
+
+static uint32_t s_bps = 3;                      // rate_enc_bytes(), latched in aoip_tx_start()
+
+// One host frame (S32_LE) into a ring row, in wire order.
+static inline void IRAM_ATTR put_row(uint8_t *row, const uint8_t *s)
+{
+    if (s_bps == 4) {
+        uint32_t *r = (uint32_t *)row; const uint32_t *v = (const uint32_t *)s;
+        for (int c = 0; c < AP_NTX; c++) r[c] = __builtin_bswap32(v[c]);
+    } else {
+        for (int c = 0; c < AP_NTX; c++, s += 4, row += 3) { row[0] = s[3]; row[1] = s[2]; row[2] = s[1]; }
+    }
+}
 
 static uint8_t (*s_ring)[FRAME_BYTES];
 static volatile int64_t s_w;                    // next index the pump writes; one writer
@@ -57,12 +77,20 @@ uint32_t aoip_tx_max_unicast(void) { return mode_1ms() ? AP_TX_MAX_UNICAST : 4; 
 uint32_t aoip_tx_latency_ns(void) { return mode_1ms() ? 1000000 : 500000; }
 // Largest packet we offer: 167 us (8 frames at 48k, 16 at 96k), or 0.5 ms in
 // the 1 ms mode (24 / 48): 2000 packets/s per flow, so 16 flows fit.
-uint16_t aoip_tx_fpp_max(void) { return (uint16_t)(rate_hz() / (mode_1ms() ? 2000 : 6000)); }
+// PCM 32: 8 channels x 48 frames x 4 bytes = 1536 does not fit one Ethernet
+// frame, so the 1 ms mode offers 1/3000 s (32 frames at 96k, 1024 bytes).
+uint16_t aoip_tx_fpp_max(void)
+{
+    if (!mode_1ms()) return (uint16_t)(rate_hz() / 6000);
+    return (uint16_t)(rate_hz() / (rate_enc_bytes() == 4 ? 3000 : 2000));
+}
+// Largest audio payload in one packet (an Ethernet frame carries 1500 bytes of IP).
+#define TX_PAYLOAD_MAX  (1500 - 20 - 8 - AOIP_AUDIO_HDR_LEN)
 // Multicast flows always use the small packet, so a receiver at 0.5 ms can use them.
 static uint16_t mcast_fpp(void) { return (uint16_t)(rate_hz() / 6000); }
 void aoip_tx_channel_name(uint16_t ch1, char *out, uint32_t cap) { snprintf(out, cap, "%02u", (unsigned)ch1); }
 
-void aoip_tx_write(const uint8_t *le24, uint32_t nframes, uint64_t now)
+void aoip_tx_write(const uint8_t *le32, uint32_t nframes, uint64_t now)
 {
     if (!s_ring) return;
     // These frames are the ones that END at `now`. In steady state that is
@@ -83,9 +111,8 @@ void aoip_tx_write(const uint8_t *le24, uint32_t nframes, uint64_t now)
     }
     for (uint32_t f = 0; f < nframes; f++) {
         uint8_t *row = s_ring[(uint64_t)(w + f) & TXR_MASK];
-        if (!le24) { memset(row, 0, FRAME_BYTES); continue; }
-        const uint8_t *s = le24 + (size_t)f * FRAME_BYTES;
-        for (int c = 0; c < AP_NTX; c++, s += 3, row += 3) { row[0] = s[2]; row[1] = s[1]; row[2] = s[0]; }
+        if (!le32) { memset(row, 0, FRAME_BYTES); continue; }
+        put_row(row, le32 + (size_t)f * USB_FRAME_BYTES);
     }
     s_w = w + nframes;
 }
@@ -104,7 +131,7 @@ static volatile uint16_t s_tx_peak[AP_NTX];
 
 // The same, at an index the caller supplies: the USB packet hook files each
 // host packet where the PTP timeline says it belongs (audio_out.c). ISR context.
-void IRAM_ATTR aoip_tx_write_at(const uint8_t *le24, uint32_t nframes, int64_t idx)
+void IRAM_ATTR aoip_tx_write_at(const uint8_t *le32, uint32_t nframes, int64_t idx)
 {
     if (!s_ring) return;
     int64_t w = s_w;
@@ -116,9 +143,7 @@ void IRAM_ATTR aoip_tx_write_at(const uint8_t *le24, uint32_t nframes, int64_t i
         s_ring_jumps++;
     }
     for (uint32_t f = 0; f < nframes; f++) {
-        uint8_t *row = s_ring[(uint64_t)(idx + f) & TXR_MASK];
-        const uint8_t *s = le24 + (size_t)f * FRAME_BYTES;
-        for (int c = 0; c < AP_NTX; c++, s += 3, row += 3) { row[0] = s[2]; row[1] = s[1]; row[2] = s[0]; }
+        put_row(s_ring[(uint64_t)(idx + f) & TXR_MASK], le32 + (size_t)f * USB_FRAME_BYTES);
     }
     s_w = idx + nframes;
 
@@ -127,9 +152,9 @@ void IRAM_ATTR aoip_tx_write_at(const uint8_t *le24, uint32_t nframes, int64_t i
     static uint32_t n;
     if ((++n & 15) == 0) {
         for (uint32_t f = 0; f < nframes; f++) {
-            const uint8_t *s = le24 + (size_t)f * FRAME_BYTES;
-            for (int c = 0; c < AP_NTX; c++, s += 3) {
-                const int32_t v = (int16_t)((uint16_t)s[2] << 8 | s[1]);
+            const uint8_t *s = le32 + (size_t)f * USB_FRAME_BYTES;
+            for (int c = 0; c < AP_NTX; c++, s += 4) {
+                const int32_t v = (int16_t)((uint16_t)s[3] << 8 | s[2]);
                 const uint16_t m = (uint16_t)(v < 0 ? (v == -32768 ? 32767 : -v) : v);
                 if (m > s_tx_peak[c]) s_tx_peak[c] = m;
             }
@@ -222,7 +247,7 @@ static void build_header(tx_flow_t *f, const uint8_t dmac[6])
 {
     esp_netif_ip_info_t ip;
     esp_netif_get_ip_info(eth_ts_netif(), &ip);
-    f->pay_len = (uint16_t)(f->nslots * f->fpp * 3);
+    f->pay_len = (uint16_t)(f->nslots * f->fpp * s_bps);
     uint8_t *h = f->hdr;
     memset(h, 0, HDR_LEN);
     memcpy(h, dmac, 6); memcpy(h + 6, eth_ts_mac(), 6); h[12] = 0x08;
@@ -276,7 +301,7 @@ static int64_t s_pass_end;
 static void tx_task(void *arg)
 {
     (void)arg;
-    static uint8_t pkt[HDR_LEN + AP_MAX_CH_PER_FLOW * 64 * 3] __attribute__((aligned(4)));
+    static uint8_t pkt[HDR_LEN + AP_MAX_CH_PER_FLOW * 64 * 4] __attribute__((aligned(4)));
     const uint32_t rate = rate_hz();
     const int64_t  delay = tx_delay_frames();
     // SEND LEAD. A packet is nominally due when the clock reaches its
@@ -349,7 +374,7 @@ static void tx_task(void *arg)
                     memset(d, 0, f->pay_len);               // not written yet, or overwritten
                     s_st.underruns++;
                 } else {
-                    const uint32_t nr = f->nruns, step = (uint32_t)f->nslots * 3;
+                    const uint32_t nr = f->nruns, step = (uint32_t)f->nslots * s_bps;
                     for (int64_t fr = 0; fr < fpp; fr++, d += step) {
                         const uint8_t *row = s_ring[(uint64_t)(src + fr) & TXR_MASK];
                         for (uint32_t k = 0; k < nr; k++) {
@@ -439,7 +464,7 @@ static void set_slots(tx_flow_t *f, const uint8_t *ids, uint32_t n, uint32_t ava
         uint32_t e = k + 1;
         if (f->ch[k]) while (e < f->nslots && f->ch[e] == f->ch[e - 1] + 1) e++;
         else          while (e < f->nslots && !f->ch[e]) e++;
-        run[nr++] = ((e - k) * 3) | (k * 3) << 8 | (f->ch[k] ? (uint32_t)(f->ch[k] - 1) * 3 << 16 : TXRUN_ZERO);
+        run[nr++] = ((e - k) * s_bps) | (k * s_bps) << 8 | (f->ch[k] ? (uint32_t)(f->ch[k] - 1) * s_bps << 16 : TXRUN_ZERO);
         k = e;
     }
     for (uint8_t k = 0; k < nr; k++) f->run[k] = run[k];
@@ -471,8 +496,9 @@ static uint32_t handle_request(const uint8_t *req, uint32_t len, uint32_t peer_i
         uint32_t dst = 0; uint16_t dport = 0;
         if (rdo >= DRR_HDR_LEN && (uint32_t)rdo + 8 <= len) { dport = dw_rd16(req + rdo + 2); dst = dw_rd32(req + rdo + 4); }
 
-        if (rate != rate_hz() || bits != AP_BITS_PER_SAMPLE) code = DRR_ERR_RATE_MISMATCH;
-        else if (!fpp || fpp > 64 || !nch || nch > AP_MAX_CH_PER_FLOW || !dst || !dport) code = DRR_ERR_RATE_MISMATCH;
+        if (rate != rate_hz() || bits != rate_enc_bits()) code = DRR_ERR_RATE_MISMATCH;
+        else if (!fpp || fpp > 64 || !nch || nch > AP_MAX_CH_PER_FLOW || !dst || !dport ||
+                 (uint32_t)nch * fpp * rate_enc_bytes() > TX_PAYLOAD_MAX) code = DRR_ERR_RATE_MISMATCH;
         else {
             // The same destination socket again is the SAME flow being
             // refreshed, not a new one (FPGA project dante_tx.c).
@@ -736,6 +762,7 @@ static void server_task(void *arg)
 // The audio task and its 250 us timer: pump + sender. Needs no address.
 esp_err_t aoip_tx_start(void)
 {
+    s_bps = rate_enc_bytes();
     s_ring = heap_caps_calloc(TXR_FRAMES, FRAME_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!s_ring) return ESP_ERR_NO_MEM;
 

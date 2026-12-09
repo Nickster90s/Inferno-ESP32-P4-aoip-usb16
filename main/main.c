@@ -308,7 +308,7 @@ void app_main(void)
     // Core 1, lowest priority: core 0 is the receive core and has none to spare.
     xTaskCreatePinnedToCore(status_task, "status", 4096, NULL, 1, NULL, AP_CORE_CONTROL);
 
-    ESP_LOGI(TAG, "up: %d channels, %s, %d-bit, fpp %u, latency %u us",
-             AP_NCH, rate_get()->label, AP_BITS_PER_SAMPLE,
+    ESP_LOGI(TAG, "up: %d channels, %s, PCM %u on the network, USB 32-bit, fpp %u, latency %u us",
+             AP_NCH, rate_get()->label, (unsigned)rate_enc_bits(),
              rate_get()->fpp, (unsigned)mclk_get_latency_us());
 }

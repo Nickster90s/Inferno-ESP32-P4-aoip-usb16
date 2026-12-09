@@ -1,7 +1,7 @@
 # USB16 — 16x16 USB Audio <-> AoIP bridge on an ESP32-P4
 
 A Waveshare ESP32-P4-ETH that is a class-compliant **16-in / 16-out USB sound
-card** (UAC2, 24 bit) on one side and a **Dante-compatible AoIP device** with
+card** (UAC2, 32 bit) on one side and a **Dante-compatible AoIP device** with
 16 transmit and 16 receive channels on the other. No driver on the computer,
 no virtual soundcard, no licensed module. Target rate **96 kHz**; 48 kHz also runs.
 
@@ -45,8 +45,14 @@ Device-added latency:
 These figures follow from the design and the regulated levels; a round-trip
 measurement with a single clock has not been made yet.
 
-Not verified: Dante Controller's view of the transmit channels, macOS and
-Windows hosts, runs longer than ten minutes, 48 kHz since the USB rework.
+macOS (checked 2026-12-09): the sound card works out of the box, the USB
+network adapter is recognised without a driver, and Dante Controller on the
+Mac finds and controls the device through that adapter and shows all 16
+transmit channels. No loop test or
+latency measurement on macOS yet.
+
+Not verified: Windows hosts,
+runs longer than ten minutes, 48 kHz since the USB rework.
 
 ## Hardware
 

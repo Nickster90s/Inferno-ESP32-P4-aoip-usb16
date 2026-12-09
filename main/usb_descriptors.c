@@ -1,4 +1,4 @@
-/* UAC2 16-in / 16-out asynchronous device, 24 bit. ONE sample rate per boot:
+/* UAC2 16-in / 16-out asynchronous device, 32 bit. ONE sample rate per boot:
  * the network's (rate.h), chosen in the controller. The host sees a
  * fixed-rate device; a rate change reboots and re-enumerates. */
 #include <stdio.h>
@@ -16,7 +16,7 @@ static tusb_desc_device_t desc_device = {
     .bDeviceClass = TUSB_CLASS_MISC, .bDeviceSubClass = MISC_SUBCLASS_COMMON,
     .bDeviceProtocol = MISC_PROTOCOL_IAD,
     .bMaxPacketSize0 = CFG_TUD_ENDPOINT0_SIZE,
-    .idVendor = USB_VID, .idProduct = USB_PID, .bcdDevice = 0x0001,
+    .idVendor = USB_VID, .idProduct = USB_PID, .bcdDevice = 0x0002,     /* 2: 32-bit samples; hosts cache descriptors per version */
     .iManufacturer = 1, .iProduct = 2, .iSerialNumber = 3,
     .bNumConfigurations = 1,
 };
@@ -59,7 +59,7 @@ uint8_t const *tud_descriptor_device_cb(void) { return (uint8_t const *)&desc_de
     TUD_AUDIO20_DESC_STD_AS_INT(UAC2_ITF_AS_OUT, 1, 2, 0), \
     TUD_AUDIO20_DESC_CS_AS_INT(UAC2_ENT_IT_USB, 0, AUDIO20_FORMAT_TYPE_I, \
     AUDIO20_DATA_FORMAT_TYPE_I_PCM, AUDIO_N_CH, CH_CFG, 0), \
-    TUD_AUDIO20_DESC_TYPE_I_FORMAT(AUDIO_BYTES_PER_SAMPLE, 24), \
+    TUD_AUDIO20_DESC_TYPE_I_FORMAT(AUDIO_BYTES_PER_SAMPLE, AUDIO_BIT_RESOLUTION), \
     TUD_AUDIO20_DESC_STD_AS_ISO_EP(UAC2_EP_OUT, ISO_ASYNC_DATA, AUDIO_EP_SZ_MAX, 1), \
     TUD_AUDIO20_DESC_CS_AS_ISO_EP(AUDIO20_CS_AS_ISO_DATA_EP_ATT_NON_MAX_PACKETS_OK, 0, \
     AUDIO20_CS_AS_ISO_DATA_EP_LOCK_DELAY_UNIT_MILLISEC, 8), \
@@ -69,7 +69,7 @@ uint8_t const *tud_descriptor_device_cb(void) { return (uint8_t const *)&desc_de
     TUD_AUDIO20_DESC_STD_AS_INT(UAC2_ITF_AS_IN, 1, 1, 0), \
     TUD_AUDIO20_DESC_CS_AS_INT(UAC2_ENT_OT_USB, 0, AUDIO20_FORMAT_TYPE_I, \
     AUDIO20_DATA_FORMAT_TYPE_I_PCM, AUDIO_N_CH, CH_CFG, 0), \
-    TUD_AUDIO20_DESC_TYPE_I_FORMAT(AUDIO_BYTES_PER_SAMPLE, 24), \
+    TUD_AUDIO20_DESC_TYPE_I_FORMAT(AUDIO_BYTES_PER_SAMPLE, AUDIO_BIT_RESOLUTION), \
     TUD_AUDIO20_DESC_STD_AS_ISO_EP(UAC2_EP_IN, ISO_ASYNC_DATA, AUDIO_EP_SZ_MAX, 1), \
     TUD_AUDIO20_DESC_CS_AS_ISO_EP(AUDIO20_CS_AS_ISO_DATA_EP_ATT_NON_MAX_PACKETS_OK, 0, \
     AUDIO20_CS_AS_ISO_DATA_EP_LOCK_DELAY_UNIT_UNDEFINED, 0)

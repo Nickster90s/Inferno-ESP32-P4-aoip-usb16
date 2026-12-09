@@ -8,9 +8,9 @@
 #include "esp_heap_caps.h"
 #include "esp_attr.h"
 
-#define FRAME_BYTES (AP_NCH * 3)
+#define FRAME_BYTES (AP_NCH * 4)          // S32_LE, as the USB side wants it
 
-// 4096 frames x 16 ch x 3 bytes = 192 KiB of internal SRAM.
+// 2048 frames x 16 ch x 4 bytes = 128 KiB of internal SRAM.
 // On the heap: it does not fit the linker's .bss region next to TinyUSB's FIFOs.
 static uint8_t (*s_ring)[FRAME_BYTES];
 #define RING_BYTES ((size_t)AP_RING_FRAMES * FRAME_BYTES)
@@ -76,9 +76,9 @@ void jb_step_playout(int64_t delta_frames)
 }
 
 bool jb_write(uint64_t first_idx, uint32_t nframes,
-              uint32_t nslots, const int8_t *slot_to_ch, const uint8_t *be24)
+              uint32_t nslots, const int8_t *slot_to_ch, const uint8_t *be, uint32_t bps)
 {
-    if (nframes == 0 || nslots == 0) { s_st.pkt_malformed++; return false; }
+    if (nframes == 0 || nslots == 0 || (bps != 3 && bps != 4)) { s_st.pkt_malformed++; return false; }
     if (!s_anchored) return false;
 
     // No lock on the per-packet path (24000/s): the pump is the only writer of
@@ -91,19 +91,18 @@ bool jb_write(uint64_t first_idx, uint32_t nframes,
     if (ahead + (int64_t)nframes <= 0) { s_st.pkt_late++; return false; }
     if (ahead + (int64_t)nframes > AP_FUTURE_GUARD_FRAMES) { s_st.pkt_future++; return false; }
 
-    const uint8_t *src = be24;
-    for (uint32_t f = 0; f < nframes; f++, src += nslots * 3) {
+    const uint8_t *src = be;
+    for (uint32_t f = 0; f < nframes; f++, src += nslots * bps) {
         int64_t a = (int64_t)first_idx + f;
         if (a < read_a) { s_st.frames_part_late++; continue; }   // partially late: keep the rest
-        uint8_t *row = s_ring[(uint64_t)a & AP_RING_MASK];
+        uint32_t *row = (uint32_t *)s_ring[(uint64_t)a & AP_RING_MASK];
         const uint8_t *p = src;
-        for (uint32_t s = 0; s < nslots; s++, p += 3) {
+        for (uint32_t s = 0; s < nslots; s++, p += bps) {
             int8_t ch = slot_to_ch[s];
-            if (ch >= 0 && ch < AP_NCH) {
-                // wire: 24-bit big endian; USB: 24-bit little endian
-                uint8_t *d = row + ch * 3;
-                d[0] = p[2]; d[1] = p[1]; d[2] = p[0];
-            }
+            if (ch >= 0 && ch < AP_NCH)
+                // wire: big endian, 24 or 32 bit; ring: S32_LE (PCM 24 -> low byte 0)
+                row[ch] = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 |
+                          (bps == 4 ? p[3] : 0);
         }
     }
 
@@ -128,25 +127,41 @@ int64_t IRAM_ATTR jb_play_peek(void)
 // holds the first sample's most significant byte in ITS top byte: the samples
 // start at byte 51 of the frame (14 Ethernet + 20 IP + 8 UDP + 9 audio header),
 // which is 3 mod 4. Every access to that memory is a bus access (~70 ns), so
-// each word is read exactly once and never copied first: 4 samples = 12 wire
-// bytes = 3 loads, 3 shifts-and-ors, 3 stores, against a 61-word copy followed
-// by a byte loop with a branch per sample.
+// each word is read exactly once and never copied first. The ring (USB) is
+// S32_LE, one word per channel, so any destination channel is word aligned.
 //
-// Only for a flow whose slots are `nslots` (a multiple of 4) CONSECUTIVE
-// channels starting at `ch0` (a multiple of 4): then the destination in the
-// ring row (48 bytes, word aligned) is word aligned too. Anything else takes
-// jb_write(). Wire is 24-bit big endian, the ring (USB) little endian:
+// PCM 24 (`jb_write_be24_words`): 4 samples = 12 wire bytes = 3 loads, for a
+// flow whose slots are `nslots` (a multiple of 4) CONSECUTIVE channels from
+// `ch0`. With C the carry word (its top byte = b0):
 //
-//     wire bytes  b0 b1 b2 | b3 b4 b5 | b6 b7 b8 | b9 b10 b11      (b0 = top byte of C)
-//     ring bytes  b2 b1 b0 | b5 b4 b3 | b8 b7 b6 | b11 b10 b9
+//     wire   b0 b1 b2 | b3 b4 b5 | b6 b7 b8 | b9 b10 b11     W1 = b1..b4, W2 = b5..b8, W3 = b9..b11 + next b0
+//     ring   (b0 b1 b2 0) (b3 b4 b5 0) (b6 b7 b8 0) (b9 b10 b11 0)   as 32-bit values, MSB first
+//
+// PCM 32 (`jb_write_be32_words`): one load per sample, any number of
+// consecutive channels: sample = top byte of the carry + the low three bytes
+// of the next word.
 //
 // `peaks` (may be NULL): max |sample| per slot of this packet, 24-bit.
-typedef uint32_t __attribute__((may_alias)) u32a_t;
+static void peaks_from_ring(uint64_t first_idx, uint32_t nframes, int64_t read_a,
+                            uint32_t nslots, uint32_t ch0, uint32_t *peaks)
+{
+    for (uint32_t s = 0; s < nslots; s++) peaks[s] = 0;
+    for (uint32_t f = 0; f < nframes; f++) {         // from the ring (cached), never from the frame again
+        const int64_t a = (int64_t)first_idx + f;
+        if (a < read_a) continue;
+        const int32_t *p = (const int32_t *)s_ring[(uint64_t)a & AP_RING_MASK] + ch0;
+        for (uint32_t s = 0; s < nslots; s++) {
+            const int32_t v = p[s] >> 8;
+            const uint32_t m = (uint32_t)(v < 0 ? -v : v);
+            if (m > peaks[s]) peaks[s] = m;
+        }
+    }
+}
 
 bool jb_write_be24_words(uint64_t first_idx, uint32_t nframes, uint32_t nslots, uint32_t ch0,
                          const volatile uint32_t *src, uint32_t *peaks)
 {
-    if (!s_anchored) return false;
+    if (!s_anchored || ch0 + nslots > AP_NCH) return false;
     const int64_t read_a = jb_play_peek();
     const int64_t ahead = (int64_t)first_idx - read_a;
     if (ahead + (int64_t)nframes <= 0) { s_st.pkt_late++; return false; }
@@ -162,38 +177,59 @@ bool jb_write_be24_words(uint64_t first_idx, uint32_t nframes, uint32_t nslots, 
             C = src[-1];
             continue;
         }
-        u32a_t *dst = (u32a_t *)(s_ring[(uint64_t)a & AP_RING_MASK] + ch0 * 3);
-        for (uint32_t g = 0; g < groups; g++, dst += 3) {
+        uint32_t *dst = (uint32_t *)s_ring[(uint64_t)a & AP_RING_MASK] + ch0;
+        for (uint32_t g = 0; g < groups; g++, dst += 4) {
             const uint32_t W1 = src[0], W2 = src[1], W3 = src[2];
             src += 3;
-            dst[0] = ((W1 >> 8) & 0xff) | ((W1 & 0xff) << 8) | ((C >> 24) << 16) | (W2 << 24);
-            dst[1] = (W1 >> 24) | ((W1 >> 8) & 0xff00) | ((W2 >> 24) << 16) | ((W2 << 8) & 0xff000000u);
-            dst[2] = ((W2 >> 8) & 0xff) | ((W3 >> 8) & 0xff00) | ((W3 << 8) & 0xff0000) | (W3 << 24);
+            dst[0] = (C >> 24) << 24 | (W1 & 0xff) << 16 | (W1 & 0xff00);
+            dst[1] = (W1 >> 16 & 0xff) << 24 | (W1 >> 24) << 16 | (W2 & 0xff) << 8;
+            dst[2] = (W2 >> 8 & 0xff) << 24 | (W2 >> 16 & 0xff) << 16 | (W2 >> 24) << 8;
+            dst[3] = (W3 & 0xff) << 24 | (W3 >> 8 & 0xff) << 16 | (W3 >> 16 & 0xff) << 8;
             C = W3;
         }
     }
 
-    if (peaks) {                                    // from the ring (cached), never from the frame again
-        for (uint32_t s = 0; s < nslots; s++) peaks[s] = 0;
-        for (uint32_t f = 0; f < nframes; f++) {
-            const int64_t a = (int64_t)first_idx + f;
-            if (a < read_a) continue;
-            const uint8_t *p = s_ring[(uint64_t)a & AP_RING_MASK] + ch0 * 3;
-            for (uint32_t s = 0; s < nslots; s++, p += 3) {
-                const int32_t v = (int32_t)(((uint32_t)p[2] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[0] << 8)) >> 8;
-                const uint32_t m = (uint32_t)(v < 0 ? -v : v);
-                if (m > peaks[s]) peaks[s] = m;
-            }
-        }
-    }
-
+    if (peaks) peaks_from_ring(first_idx, nframes, read_a, nslots, ch0, peaks);
     const uint64_t end = first_idx + nframes;
     if ((int64_t)end - (int64_t)s_rx_head > 0) s_rx_head = end;
     s_st.pkt_written++;
     return true;
 }
 
-void IRAM_ATTR jb_read(uint8_t *le24, uint32_t nframes, uint32_t *peaks)
+bool jb_write_be32_words(uint64_t first_idx, uint32_t nframes, uint32_t nslots, uint32_t ch0,
+                         const volatile uint32_t *src, uint32_t *peaks)
+{
+    if (!s_anchored || ch0 + nslots > AP_NCH) return false;
+    const int64_t read_a = jb_play_peek();
+    const int64_t ahead = (int64_t)first_idx - read_a;
+    if (ahead + (int64_t)nframes <= 0) { s_st.pkt_late++; return false; }
+    if (ahead + (int64_t)nframes > AP_FUTURE_GUARD_FRAMES) { s_st.pkt_future++; return false; }
+
+    uint32_t C = *src++;
+    for (uint32_t f = 0; f < nframes; f++) {
+        const int64_t a = (int64_t)first_idx + f;
+        if (a < read_a) {
+            s_st.frames_part_late++;
+            src += nslots;
+            C = src[-1];
+            continue;
+        }
+        uint32_t *dst = (uint32_t *)s_ring[(uint64_t)a & AP_RING_MASK] + ch0;
+        for (uint32_t s = 0; s < nslots; s++) {
+            const uint32_t W = *src++;              // W = b1 b2 b3 | next b0
+            dst[s] = (C >> 24) << 24 | (W & 0xff) << 16 | (W & 0xff00) | (W >> 16 & 0xff);
+            C = W;
+        }
+    }
+
+    if (peaks) peaks_from_ring(first_idx, nframes, read_a, nslots, ch0, peaks);
+    const uint64_t end = first_idx + nframes;
+    if ((int64_t)end - (int64_t)s_rx_head > 0) s_rx_head = end;
+    s_st.pkt_written++;
+    return true;
+}
+
+void IRAM_ATTR jb_read(uint8_t *le32, uint32_t nframes, uint32_t *peaks)
 {
     // Called from the audio task OR from the USB interrupt (never both at
     // once: audio_out.c hands over on the capture stream's state).
@@ -210,22 +246,22 @@ void IRAM_ATTR jb_read(uint8_t *le24, uint32_t nframes, uint32_t *peaks)
         uint32_t at = (uint32_t)((uint64_t)(from + done) & AP_RING_MASK);
         uint32_t run = AP_RING_FRAMES - at;
         if (run > nframes - done) run = nframes - done;
-        memcpy(le24 + (size_t)done * FRAME_BYTES, s_ring[at], (size_t)run * FRAME_BYTES);
+        memcpy(le32 + (size_t)done * FRAME_BYTES, s_ring[at], (size_t)run * FRAME_BYTES);
         memset(s_ring[at], 0, (size_t)run * FRAME_BYTES);
         done += run;
     }
 
     if (peaks) {
-        const uint8_t *p = le24;
+        const int32_t *p = (const int32_t *)le32;
         for (uint32_t f = 0; f < nframes; f++) {
-            for (int c = 0; c < AP_NCH; c++, p += 3) {
-                int32_t v = (int32_t)((uint32_t)p[0] << 8 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 24) >> 8;
+            for (int c = 0; c < AP_NCH; c++, p++) {
+                int32_t v = *p >> 8;
                 uint32_t a = (uint32_t)(v < 0 ? -v : v);
                 if (a > peaks[c]) peaks[c] = a;
             }
         }
     }
-    if (s_mute) memset(le24, 0, (size_t)nframes * FRAME_BYTES);
+    if (s_mute) memset(le32, 0, (size_t)nframes * FRAME_BYTES);
 }
 
 void jb_get_stats(jb_stats_t *out)
