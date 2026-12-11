@@ -472,8 +472,16 @@ with one clock.
   `_netaudio-arc` / `_netaudio-cmc` are therefore added LAST, or after a
   rename Controller saw only the goodbye and found the new name only on a
   re-search. ARC `0x3320` is answered 0x31 (as a Prodigy): with 0x22 DC
-  re-polled 0x1100/0x3320 every 3 s. Still unanswered: `0x2002`, which DC
-  polls while renaming (content `0001 0001 0010`).
+  re-polled 0x1100/0x3320 every 3 s.
+- **ARC `0x2002` is left unanswered (0x22) on purpose** (user, 2026-12-11).
+  An extended TX channel list: DC sent it ~90 times in one session to the
+  new board (content `0001 0001 0010`), trigger unknown -- not the rename.
+  A Prodigy answers: u16 record size 0x14, u16 offset of a 24-byte shared
+  block (holds its latency, 500000 ns, and unknown 0x1167 / 0x0140 / 8 / 2),
+  u8 0x20, u8 count, u16 record offsets; per channel `0a00, ch, name off,
+  0000, 0064, format off (same block as 0x2000), 0000, 7fff, ch, 0000`.
+  The Switchover answers 0x22 too and DC works. Do not invent the unknown
+  fields.
 - **Update mDNS records in place** (`mdns_service_txt_set_for_host`), never
   remove-all-and-publish: after such a burst a Prodigy and avahi both kept
   the old TXT of some channels although the board answered a direct query
