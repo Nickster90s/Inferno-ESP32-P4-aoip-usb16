@@ -461,6 +461,19 @@ with one clock.
   `aoip_mdns_host()` the mDNS host. Tested with ARC 0x1002 (dantectl's
   proto.py) and avahi's `_netaudio-arc` under the new host; Dante Controller
   on macOS works with it through the USB adapter (user, 2026-12-09).
+- **Device name and rename (1.2.5 / DAC8 1.2.3, 2026-12-11).** Default
+  `N-Series-USB16-xxxxxx` (MAC's last three bytes), kept in NVS `dev/name`
+  when renamed. **Letters, digits and `-` only**: Dante Controller's Rename
+  Device field (`DeviceNameDocument` in `DanteController.jar`) silently
+  refuses any other character and stays EMPTY -- that was the `_` in
+  `N-Series_USB16`. Rename = ARC `0x1001`, content the new name
+  NUL-terminated; answered OK, applied after the reply (`s_new_name`).
+  mDNS announces services newest first in ONE packet of at most 32 answers:
+  `_netaudio-arc` / `_netaudio-cmc` are therefore added LAST, or after a
+  rename Controller saw only the goodbye and found the new name only on a
+  re-search. ARC `0x3320` is answered 0x31 (as a Prodigy): with 0x22 DC
+  re-polled 0x1100/0x3320 every 3 s. Still unanswered: `0x2002`, which DC
+  polls while renaming (content `0001 0001 0010`).
 - **Update mDNS records in place** (`mdns_service_txt_set_for_host`), never
   remove-all-and-publish: after such a burst a Prodigy and avahi both kept
   the old TXT of some channels although the board answered a direct query

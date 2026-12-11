@@ -129,7 +129,9 @@
 // Identity
 // ---------------------------------------------------------------------------
 
-#define AP_DEFAULT_NAME     "N-Series_USB16"
+// Letters, digits and "-" only: Dante Controller's Rename Device field
+// (DeviceNameDocument) refuses any other character and then stays EMPTY.
+#define AP_DEFAULT_NAME     "N-Series-USB16"
 
 // ---------------------------------------------------------------------------
 // Task layout
