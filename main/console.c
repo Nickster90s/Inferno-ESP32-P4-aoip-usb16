@@ -8,6 +8,7 @@
 // dangerous knob reachable from this file.
 
 #include "console.h"
+#include "netcfg.h"
 #include "rate.h"
 #include "app_config.h"
 #include "media_clock.h"
@@ -34,6 +35,7 @@ static void help(void)
       "  l <us>       receive latency, %u..%u us\n"
       "  r            re-anchor the playout pointer to PTP now\n"
       "  n <name>     device name (re-advertises mDNS)\n"
+      "  N            back to DHCP / link-local (undo a static IP) and restart\n"
       "  k            force a subscription refresh\n"
       "  E            restart the EMAC (as the RX watchdog does)\n"
       "  m [0|1]      mute the capture (USB in) side\n"
@@ -139,6 +141,13 @@ static void console_task(void *arg)
         case 'r': mclk_anchor(); break;
         case 'n':
             if (*arg) { aoip_mdns_set_name(arg); printf("name -> %s\n", arg); }
+            break;
+        case 'N':
+            // Recovery when a static address made the board unreachable.
+            netcfg_set_dynamic();
+            printf("IP: DHCP / link-local -- restarting\n");
+            vTaskDelay(pdMS_TO_TICKS(200));
+            eth_ts_reboot();
             break;
         case 'k': subscriber_force_refresh(); printf("refreshing\n"); break;
         case 'E': eth_ts_force_restart(); break;

@@ -29,6 +29,7 @@
 #include "aoip_arc.h"
 #include "aoip_mdns.h"
 #include "usbnic.h"
+#include "netcfg.h"
 #include "aoip_info.h"
 #include "subscriber.h"
 #include "telem.h"
@@ -222,6 +223,7 @@ void app_main(void)
 
     // 1. Ethernet
     ESP_ERROR_CHECK(eth_ts_init());
+    netcfg_apply(eth_ts_netif());      // static address from Dante Controller, or DHCP / link-local
     // One GROUP entry of the EMAC's 8 address filters, before anything
     // joins: all link-local IP multicast (224.0.0.x: all-hosts, mDNS, device
     // info .231, heartbeat .233 -- lwIP's joins took an entry each, duplicates

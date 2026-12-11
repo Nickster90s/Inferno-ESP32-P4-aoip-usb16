@@ -482,6 +482,20 @@ with one clock.
   0000, 0064, format off (same block as 0x2000), 0000, 7fff, ch, 0000`.
   The Switchover answers 0x22 too and DC works. Do not invent the unknown
   fields.
+- **IP address from Dante Controller (1.2.6 / DAC8 1.2.4, 2026-12-11)**,
+  `netcfg.c` (same file in both trees). Network Config unlocks with bit
+  0x40 in `c[0x16]` of the 0x60 versions message (`hasStaticIp()`). 0x11
+  is the full layout (one interface, flags 1 link up / 2 static, then the
+  0x18-byte reboot record: filled = "must be rebooted"); 0x13 with a body
+  (first byte = record count; DC's QUERY carries 8 zero bytes) is the write,
+  repeated every ~2 s until 0x11 shows it, so NVS (`net/cfg`) is written only
+  on a change. Static or dynamic (DHCP, link-local fallback), applied at the
+  next boot: `esp_netif_dhcpc_stop` + `set_ip_info` before Ethernet starts.
+  DC's Reboot = info 0x90, content u16 1. Tested by the user on USB16 and
+  DAC8: static 169.254.3.30 after Reboot, back to dynamic. A static boot
+  has its address after ~3 s (link-local ~13 s). Recovery: console `N`.
+  The Mac reaches everything through this board's USB adapter with a
+  link-local address: a static address outside 169.254/16 cuts it off.
 - **Update mDNS records in place** (`mdns_service_txt_set_for_host`), never
   remove-all-and-publish: after such a burst a Prodigy and avahi both kept
   the old TXT of some channels although the board answered a direct query
