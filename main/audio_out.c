@@ -40,6 +40,14 @@ static void play_reset(void);
 
 static usb_phy_handle_t s_phy;
 static volatile bool s_play_on, s_cap_on;
+
+// Last host playback packet that carried audio (esp_timer us, low 32 bits).
+// A host can open the playback stream and then send nothing (2026-12-17: the
+// Mac after the board restarted under a running player). The flows were never
+// started and the receivers re-requested them every few seconds without
+// getting a packet; a host that goes quiet now gets silence, as when closed.
+#define PLAY_QUIET_US     20000
+static volatile uint32_t s_play_last_us;
 static audio_usb_stats_t s_st;
 static volatile uint32_t s_blocks;
 static volatile uint32_t s_peak[AP_NCH];
@@ -103,7 +111,7 @@ bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const *req)
 {
     (void)rhport;
     const uint8_t itf = TU_U16_LOW(req->wIndex), alt = TU_U16_LOW(req->wValue);
-    if (itf == UAC2_ITF_AS_OUT) { play_reset(); s_play_on = alt == 1; }
+    if (itf == UAC2_ITF_AS_OUT) { play_reset(); s_play_last_us = (uint32_t)esp_timer_get_time() - 1000000u; s_play_on = alt == 1; }
     if (itf == UAC2_ITF_AS_IN)  {
         s_cap_on  = alt == 1;
     }
@@ -228,6 +236,7 @@ bool IRAM_ATTR tud_audio_rx_packet_isr(uint8_t func_id, const uint8_t *buf, uint
     }
     if (n) {
         aoip_tx_write_at(buf, n, s_wh);
+        s_play_last_us = (uint32_t)esp_timer_get_time();
         s_wh += n;
         s_st.play_frames += n;
     } else {
@@ -333,8 +342,10 @@ void audio_out_pump(void)
         if (due) jb_read(s_cap, (uint32_t)due, (tick & 31) == 0 ? (uint32_t *)s_peak : NULL);
     }
 
-    // Host not playing: the flows carry silence.
-    if (!s_play_on && have_now) aoip_tx_silence_to(now);
+    // Host not playing, or playing but sending no audio: the flows carry silence.
+    const bool host_quiet = !s_play_on ||
+        (uint32_t)esp_timer_get_time() - s_play_last_us > PLAY_QUIET_US;
+    if (host_quiet && have_now) aoip_tx_silence_to(now);
 
     const uint32_t dt = (uint32_t)(esp_timer_get_time() - t0);
     if (dt > s_st.pump_max_us) s_st.pump_max_us = dt;
